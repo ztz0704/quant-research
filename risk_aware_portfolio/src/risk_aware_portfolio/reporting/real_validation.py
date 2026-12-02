@@ -226,10 +226,10 @@ missing vendor publication timestamps or fix retrospective universe selection.
 Run from the project root in Windows CMD:
 
 ```cmd
-uv sync --extra real-data
-uv run pytest
-uv run --extra real-data python scripts\\fetch_ashare_data.py
-uv run --extra real-data python scripts\\validate_ashare.py
+uv --directory .. sync --locked --dev
+..\\.venv\\Scripts\\python.exe -m pytest
+..\\.venv\\Scripts\\python.exe scripts\\fetch_ashare_data.py
+..\\.venv\\Scripts\\python.exe scripts\\validate_ashare.py
 ```
 
 All empirical figures, tables, logs and backtests are under `outputs/ashare`.

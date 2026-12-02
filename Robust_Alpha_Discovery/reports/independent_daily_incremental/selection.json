@@ -1,0 +1,16 @@
+{
+  "selected": {
+    "factor": "low_vol_20",
+    "policy": "exclude_bottom_20"
+  },
+  "selection_cutoff": "2022-12-31 18:00:00",
+  "criterion": "positive net active in each validation year; coverage gates; highest validation mean",
+  "validation_years": [
+    2021,
+    2022
+  ],
+  "test_years": [
+    2023
+  ],
+  "incremental_criterion": "challenger also requires positive paired net increment in each validation year and sufficient matched periods"
+}

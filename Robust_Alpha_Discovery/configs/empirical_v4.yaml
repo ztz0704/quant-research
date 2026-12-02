@@ -1,0 +1,29 @@
+# Independent exploratory experiment. Does not unlock the V2/V3 final holdout.
+name: empirical_v4_2015_cohort
+seed: 20261029
+data:
+  cohort_date: '2015-01-05'
+  start: '2015-01-01'
+  end: '2023-12-31'
+  assets: 300
+  archive: data/empirical_v4/archive
+  bootstrap_archive: data/historical_v3/archive
+  directory: data/empirical_v4
+  pause: 1.0
+  timeout: 90
+research:
+  horizon: 5
+  min_assets: 50
+  min_history: 120
+  min_adv_cny: 10000000
+  development_end: '2018-12-31'
+  validation_end: '2019-12-31'
+  test_years: [2020, 2021, 2022, 2023]
+  train_sessions: 756
+  hac_lags: 10
+  bootstrap_block: 20
+  bootstrap_repeats: 2000
+  round_trip_cost_bps: [0, 10, 20, 40]
+  ridge_alpha: 100.0
+  boosting: {max_iter: 100, max_leaf_nodes: 15, min_samples_leaf: 100, l2_regularization: 100.0, learning_rate: 0.05}
+output: reports/empirical_v4

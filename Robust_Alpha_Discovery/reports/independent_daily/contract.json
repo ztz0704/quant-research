@@ -1,0 +1,10 @@
+{
+  "data": "independent adjusted daily observations",
+  "cohort_assets": 300,
+  "target": "next open to open five market sessions later",
+  "score_units": "dimensionless",
+  "policy_statistics": "complete-period paired research accounting, no NAV across interruptions",
+  "fees": "self-financing L1 fees on drifted weights, both policy and benchmark",
+  "missing_labels": "keep full decision universe; invalidate paired period and restart accounting segment",
+  "status_and_corporate_cash": "not certified; adjusted-price research only"
+}

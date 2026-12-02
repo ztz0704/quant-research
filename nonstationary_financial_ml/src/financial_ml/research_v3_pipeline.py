@@ -1,4 +1,4 @@
-"""V3 orchestration inside the existing ML environment; Risk has its own runtime."""
+"""V3 orchestration with a risk subprocess using the same interpreter."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import subprocess
+import sys
 from copy import deepcopy
 from datetime import datetime, timezone
 from importlib.metadata import version
@@ -180,7 +181,7 @@ def execute_risk(bridge: Path, destination: Path) -> None:
         environment[name] = "1"
     process = subprocess.run(
         [
-            str(root / ".venv/Scripts/python.exe"),
+            sys.executable,
             str(root / "scripts/run_research_v3.py"),
             "--bundle",
             str(bridge.resolve()),

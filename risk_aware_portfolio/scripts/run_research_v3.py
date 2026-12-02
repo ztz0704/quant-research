@@ -1,4 +1,4 @@
-"""Windows CMD: .venv\\Scripts\\python.exe scripts\\run_research_v3.py --bundle PATH"""
+"""Run a risk bundle using the workspace interpreter."""
 
 import argparse
 from pathlib import Path

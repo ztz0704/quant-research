@@ -1,0 +1,15 @@
+{
+  "status": "passed",
+  "identity": "all raw, parquet, code, config and output hashes",
+  "model_replay_max_errors": {
+    "2020_ridge": 0.0,
+    "2020_hgb": 0.0,
+    "2021_ridge": 0.0,
+    "2021_hgb": 0.0,
+    "2022_ridge": 0.0,
+    "2022_hgb": 0.0
+  },
+  "future_feature_perturbation": "exactly unchanged through 2021-06-30",
+  "immature_label_refit": "identical training and first-fold predictions",
+  "grade": "EXPLORATORY_ONLY; engineering validation is not a PIT certificate"
+}

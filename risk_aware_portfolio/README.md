@@ -1,461 +1,310 @@
-# Risk-Aware Portfolio Construction
-
-V2 update (2026-10-12): the close-return engine rejects incompatible next-open
-forecasts before risk estimation. `alpha.input_mode: expected_return` preserves
-calibrated decimal return units (requires timing metadata and `winsorize: false`);
-covariance/factor labels are checked at optimization. A separate long-only open
-rank diagnostic reuses self-financing accounting, with unknown holdings stopping
-NAV. V3 now implements dynamic open risk optimization and explicit action accounting;
-authenticated market publication and action evidence remain unavailable. See [V3 overview](../README.md) and
-[reproduction guide](../README.md).
+# 风险组合
 
-## Barra-style Factor Risk Model, Constrained Portfolio Optimization and Performance Attribution
+本项目把排序分数或预期收益转换为受风险、仓位和交易约束的目标权重，并记录现金、持仓、收益及归因。
 
-> The objective is not to demonstrate a deployable trading strategy, but to study how
-> risk modeling, portfolio constraints, and implementation costs transform a
-> cross-sectional alpha signal into realized portfolio performance.
+| 运行入口 | 输入 | 主要输出 |
+|---|---|---|
+| [开盘事件组合](scripts/run_research_v3.py) | ML 生成的 risk_inputs/ | 逐日目标、开盘订单与持仓事件、收益覆盖、组合和风险诊断 |
+| [独立收盘收益研究](scripts/validate_ashare.py) | [ashare.yaml](configs/ashare.yaml) 与 60 股收盘收益面板 | 日频风险快照、权重、收益、归因和约束诊断 |
 
-A standalone companion to **Robust Alpha Discovery**. This repository owns the
-portfolio construction layer: factor risk, constraints, turnover, self-financing
-accounting, and reconciled attribution. Its first evaluation uses a known synthetic
-DGP; the input interface is supplier independent. Core research logic is in `src/`.
+## 先看交易成本归因
 
-## Motivation
+第一次上手可以先回答一个问题：保持同一组风险约束，在优化目标中加入交易成本惩罚，最终省下了多少费用？以下从仓库根目录开始，第一行进入本项目。首次运行同步仓库共享环境，其中包含真实数据采集依赖。已有根环境时可直接查看下面三项输入。
 
-A positive cross-sectional IC does not determine investable returns. A rank portfolio
-may inherit sector/style premia, a covariance optimizer may amplify estimation error,
-and implementation costs may consume expected alpha. We need to inspect the entire
-translation from forecast to holdings and realized net performance.
+~~~powershell
+Set-Location .\risk_aware_portfolio
+uv --directory .. sync --locked --dev
+~~~
 
-## Research Question
+~~~powershell
+Test-Path .\outputs\ashare\backtests\experiments\cost_penalty_0.0\returns.parquet
+Test-Path .\outputs\ashare\backtests\experiments\cost_penalty_1.0\returns.parquet
+Test-Path ..\nonstationary_financial_ml\outputs\research_v3\historical_integration\portfolio\portfolio_orders.parquet
+..\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, '../alpha_research_playbook/deployment'); from evaluate_daily_evidence import portfolio_evidence; portfolio_evidence()"
+Import-Csv .\outputs\ashare\paired_cost_check\summary.csv | Format-Table
+~~~
 
-1. How much forecast return survives risk constraints and implementation costs?
-2. Is apparent alpha explained by industry/style exposure?
-3. Does construction improve risk-adjusted performance, and what supports that claim?
-4. How do turnover, concentration and optimizer sensitivity change with assumptions?
-5. Do as-of risk forecasts calibrate to subsequent realized risk?
-6. Can daily/cumulative factor, residual and cost ledgers reconcile exactly to NAV?
+前两份收益表来自[独立收盘回测的参数实验](#运行与复核)。第三份订单表来自[ML 开盘实验](../nonstationary_financial_ml/README.md#输入文件产物与复现)，用于生成首次估值中断清单。脚本先写成本归因，再读订单表，三项齐备才能完成全部输出。
 
-## Architecture
+`mean`、`ci_low`、`ci_high` 的单位是 **bp/收益日**。2023 年的两组组合有 241 个共同收益日，调仓日也完全对应。按同一日配对，程序逐日校验下面的净收益恒等式，再按十日块重采样。[逐日归因](outputs/ashare/paired_cost_check/daily.csv) · [结果与区间](outputs/ashare/paired_cost_check/summary.csv)
 
-```mermaid
-flowchart LR
-  A[External alpha + PIT panel] --> B[Cross-sectional preprocessing]
-  A --> C[Lagged factor regression]
-  C --> D[Trailing factor covariance + specific risk]
-  D --> E[Constrained CVXPY optimization]
-  B --> E
-  E --> F[Trade costs + self-financing accounting]
-  F --> G[Next-period return + holdings drift]
-  G --> H[Attribution + calibration + stress tests]
-  G --> E
-```
+| 字段 | 怎么读 | 当前日均值 |
+|---|---|---:|
+| `gross_delta_bp` | 启用惩罚后，持仓毛收益相对原组合的变化 | +0.38985 |
+| `fee_saving_bp` | 原组合费用减去启用惩罚后的费用 | +0.60956 |
+| `fee_capital_effect_bp` | 费用占用资金后，该部分资金少赚或少亏的收益差 | +0.00037 |
+| `net_delta_bp` | 前三项相加，等于启用惩罚后的净收益差 | +0.99978 |
 
-The schema and industry vocabulary are declared before the evaluation. OLS/WLS,
-sample/EWMA risk, long-only/long-short constraints, and daily/weekly/monthly schedules
-are independently configurable. The added `risk/model.py`, `utils/config.py`,
-`backtest/accounting.py`, and `reporting/` coordinate small components and keep
-scripts/notebooks thin. 本 README explains research tradeoffs.
+日均节费的 95% 区间为 **[0.56, 0.66] bp**，净收益差的区间为 **[−1.07, 3.14] bp**。在[绩效总表](outputs/ashare/tables/performance_summary.csv)中比较 `Risk-Aware Portfolio` 和 `Risk-Aware + TC`，平均每次调仓双边换手从 31.41% 降至 7.96%。这里的日均差、调仓日换手与净值曲线的复合年化收益各有不同分母。
 
-## Methodology
+## 开盘事件组合
 
-### Alpha Input
+### 输入
 
-Long-format parquet or CSV:
+| 输入包文件 | 必需信息 |
+|---|---|
+| panel.parquet | 证券、日期、交易所、原始开收盘价和可用时间、可买卖状态、成交比例、公司行动字段、风险暴露和收益标签 |
+| calendar.parquet | 每个交易所的交易日，用于下一个开盘、收益区间和最后一次退出 |
+| signals.parquet | 决策日期和证券、Ridge/HGB、score、expected_return、rev、模型版本、特征与决策时刻、拟合及校准截止时间和收益口径 |
+| contract.json | 输入文件和实现的 SHA256、决策日历、组合及风险参数、输出目录和执行情景 |
 
-```text
-date | asset | return | alpha | market_cap | industry | size | value |
-momentum | volatility | liquidity | [quality]
-```
+ML 的 expected_return 是 $O^*_{t+2}/O^*_{t+1}-1$ 的预期小数收益。入口校验信号覆盖和模型时间线，同日两模型须覆盖同一证券范围。风险估计可读取已成熟的历史标签，交易决策只使用当时可见的状态与信号。[ML 包生成](../nonstationary_financial_ml/README.md#输入文件产物与复现) · [接口校验与组合入口](src/risk_aware_portfolio/backtest/research_v3.py)
 
-`return_t` is the simple return ending at t. `alpha_t`, exposures and market cap
-must be available by the t decision boundary. External `date,asset,alpha` signals
-merge one-to-one via `data.alpha_path`; missing signals fail. No supplier SDK
-is required. Optional quality can be added to the configured style list.
+### 风险、权重与事件账
 
-Same-date MAD clipping uses median ± multiplier × 1.4826 × MAD, followed by
-population cross-sectional z-scoring. Zero-MAD inputs are collapsed to their
-median; constant z-scores become zero. A fixed ex-ante `alpha.scale` maps scores
-to daily expected-return units. This scaling is an assumption, not a fitted
-full-sample IC conversion.
+1. 每个历史决策日使用当时的行业及 size、momentum_20、volatility_20、illiquidity_20 暴露，对该日对应的开盘区间收益做截面 WLS。当前快照取标签可用时间不晚于当天 18:00 的回归结果，至少 63 次，最多 126 次。因子协方差与特异方差使用 EWMA。某股不足 20 个残差观测时，配置允许用历史残差方差的截面 90% 分位数作为先验并记录；之后向截面中位数收缩，构造 $\Sigma=XFX^\top+D$。[开盘风险实现](src/risk_aware_portfolio/risk/open_model.py)
+2. 排序策略将反转、Ridge 或 HGB 的前 20% 证券等权。优化策略直接使用校准收益和对应开盘风险矩阵，使用收盘估值计算交易前权重，按日生成目标。优化器沿用下文的仓位、敞口和风险约束，并设单股最小目标权重为 0.000001。基准是当日共同股票池的等权、零费用组合。费用情景为实际成交额的 0、5、10、20 bp，成本惩罚只在对应策略的目标函数启用。
+3. 18:00 根据原始收盘价、净值和费用预留把目标权重换成股数。次个交易日 09:30 按原始开盘价和输入的可成交比例回放，先卖出已结算库存，再用可用现金为买单按统一比例分配资金。回放允许小数股数。开盘重新按行情、状态和公司行动检查；未完成的订单留在队列中，可由下一次目标取消或替换。
+4. 对带符号成交股数 $q$，现金变化为 $-qP_{\rm open}-fee$，库存变化为 $q$。每次开盘用现金加持仓市值核算净值，检查交易后净值等于交易前净值减费用。终端尝试清算并记录剩余库存。未知公司行动或缺失估值会阻断完整收益，完整窗口要求体现在 performance_status 中。[事件实现](src/risk_aware_portfolio/backtest/open_events.py)
 
-Neutralization projects alpha onto selected risk columns:
+### 输出与运行
 
-$$\alpha_t=X_t\beta_t+u_t,\qquad \tilde\alpha_t=\hat u_t.$$
+默认随 ML 实验写入 outputs/research_v3/historical_integration/portfolio/。现有历史整合使用原生日线状态推导的全额成交情景。现有等权基准只有 11/294 个有效收益区间，完整窗口绩效字段留空。[已有组合产物](../nonstationary_financial_ml/outputs/research_v3/historical_integration/portfolio/portfolio_performance.csv)
 
-Industry, size, style and joint modes are available. Residuals are rescaled after
-projection; raw input, raw standardized and neutralized alpha are all saved.
-Rank IC compares t alpha with t+1 return. Neutralization may remove legitimate
-factor premia as well as unintended exposures.
+| 输出 | 内容 |
+|---|---|
+| portfolio_targets、portfolio_decisions、actual_fill_constraint_audit | 目标权重、求解状态、约束余量和实际成交权重约束 |
+| portfolio_orders、portfolio_events、portfolio_holdings | 委托、拒绝、成交和未成交，开盘现金/净值事件，持仓和在途数量 |
+| portfolio_periods、portfolio_performance、portfolio_attribution | 区间净收益、费用、覆盖、结果状态和归因 |
+| open_risk_snapshot_audit、risk_calibration_daily、risk_manifest.json | 风险可用时间、残差先验、预测及实现风险、输入输出哈希 |
 
-### Factor Risk Model
+想追踪开盘估值为何中断，可在[首次未解决持仓事件表](outputs/ashare/paired_cost_check/first_unresolved_by_asset.csv)中筛选 `strategy=Benchmark_equal`。首项为 `sh600019`、2022-10-13、`corporate_action_unknown`。持仓记录确认该日受影响的股数，公司公告给出每股税前 0.18 元；完整事件账还要覆盖其他持仓的公司行动和现金到账。当前等权基准有效收益区间为 11/294，`performance_status` 记录了这个覆盖缺口。[开盘区间绩效](../nonstationary_financial_ml/outputs/research_v3/historical_integration/portfolio/portfolio_performance.csv) · [公司披露](https://vip.stock.finance.sina.com.cn/corp/view/vCB_AllBulletinDetail.php?id=9125681&stockid=600019)
 
-The forecasting convention is
+通常由 ML 入口调用风险子进程。已有输入包、只想单独回放时，在本目录先检查合约的绝对输出路径。旧工作区迁移过的包应先从 ML 开盘入口重建，本机新生成的结果会落在下面的预期目录。运行将更新该目录的组合产物。
 
-$$r_{t+1}=X_t f_{t+1}+\epsilon_{t+1}.$$
+~~~powershell
+$run = (Resolve-Path '..\nonstationary_financial_ml\outputs\research_v3\historical_integration').Path
+$bundle = Join-Path $run 'risk_inputs'
+$contract = Get-Content (Join-Path $bundle 'contract.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($contract.output_directory -eq (Join-Path $run 'portfolio')) {
+    ..\.venv\Scripts\python.exe scripts\run_research_v3.py --bundle $bundle
+} else {
+    Write-Output "当前合约指向 $($contract.output_directory)，请从 ML 项目的开盘入口生成本机合约。"
+}
+~~~
 
-At close t, the most recent regression is `return_t ~ exposure_(t-1)`, with prior
-market caps. An intercept plus J−1 sector dummies avoids the industry dummy trap.
-The first configured industry is the fixed reference; coefficients are relative
-to it. All J industry dummies are reconstructed for portfolio constraints.
-Style exposures are standardized only within the current date.
+## 独立收盘收益研究
 
-OLS and WLS minimize
+以下公式的收益为日频小数，协方差为日频收益平方。年化跟踪误差预算进入约束时换算为日频。
 
-$$\sum_i \omega_{i,t-1}(r_{i,t}-X_{i,t-1}f_t)^2,$$
+### 面板输入与处理
 
-where default WLS $\omega_i=\sqrt{\text{market cap}_i}$. The solve transforms rows
-by $\sqrt{\omega_i}$, uses rank-revealing least squares, and rejects unidentified
-designs. Saved diagnostics include rank, condition number and weighted R².
+#### 固定 60 股和新浪原始缓存
 
-The synthetic generator draws sequentially:
+[ashare_universe.csv](configs/ashare_universe.csv) 声明 60 股和六个业务组：银行、其他金融、消费、工业、资源公用、科技医疗。它是研究者回溯指定的篮子，不是历史指数成员数据，业务组也不是认证的 PIT 行业。
 
-$$r_{t+1}=X_t f_{t+1}+\mu_t+\eta_{t+1}.$$
+采集范围为 2022-01-01—2023-12-29。原始价格、股数、后复权因子和必要的历史流通 A 股数据由 [sina.py](src/risk_aware_portfolio/data/sina.py) 直接保存响应，再使用 AKShare 相关解码器处理。每个响应有地址、抓取时间、SHA256；缓存复用前校验哈希。
 
-It includes evolving exposures, incidental alpha/style overlap, known factor
-covariance and known idiosyncratic variance. Truth artifacts are separated from
-estimation. Factor regression can absorb alpha aligned with X; perfect recovery
-is neither assumed nor manufactured.
+| 输入 | 标准化与用途 |
+|---|---|
+| OHLC、volume、amount | 原始报价与量额，保留真实日期，不接受库隐式补齐行情 |
+| outstanding_share | 上游万股单位乘 10,000；普通接口缺失时可使用有日期的流通 A 股历史 |
+| hfq_factor | 按供应商生效日期向后 as-of 拼接，不使用未来事件 |
+| 交易日历 | 由 sh000001 原生报价日期形成该实验参考日历 |
+| 停牌声明 | [ashare_suspensions.csv](configs/ashare_suspensions.csv)，包含停牌日期与公告日期 |
 
-### Covariance Estimation
+股本代理的类别随来源记录；close×outstanding_share 不应一概描述为已认证总市值。生效日期可得不等于当年公开/修订时间已核证，清单明确 pit_certified=false。
 
-At t, factor and specific histories use the last at most L observations through t:
+#### 缺口和停牌
 
-$$\hat\Sigma_t=X_t\hat F_tX_t^\top+\operatorname{diag}(\hat d_t).$$
+[insert_suspension_marks](src/risk_aware_portfolio/data/suspensions.py) 只对已声明且公告不晚于停牌日的缺口允许估值延续。停牌行沿用此前 OHLC 估值，成交量和金额为零，tradable=false、native_quote=false；复权估值也按此前值延续。
 
-Sample covariance uses ddof=1. EWMA uses normalized finite-window weights
-$q_s\propto\lambda^{t-s}$, a weighted mean and denominator $1-\sum_s q_s^2$.
-It is distinct from an infinite uncentered recursive second moment. Warmup uses
-`min_observations` actual factor regressions; the maximum window is `lookback`.
+未知缺口报错，不删除股票，也不把它自动解释为停牌。缺少更早估值、停牌声明与原生报价矛盾、日期重复、非正原生价格/量都会报错。
 
-Specific variances support both estimators, same-date median shrinkage and an
-explicit positive variance floor. No future pooled statistic initializes risk.
+调仓当日如有任一证券停牌，推迟整批周度调仓，并在后续可交易日重试。
 
-Symmetry, eigenvalues and conditioning are recorded. Material asymmetry and
-nonfinite input fail. Eigenvalue clipping is permitted only as an audited numerical
-repair: warnings, before/after eigenvalue tables, and the repair variance adjustment
-are retained. The optimizer independently requires an already validated PSD matrix.
+#### 复权收益与特征
 
-A factor model reduces dimensionality and gives interpretable controls. It assumes
-diagonal specific risk and does not eliminate estimation error. An unrestricted
-N-asset sample covariance becomes singular when N exceeds the historical rank;
-EWMA adapts to regimes but has fewer effective observations and may be noisier.
+[ashare.py](src/risk_aware_portfolio/data/ashare.py) 使用：
 
-### Portfolio Optimization
+$$
+P_t^*=C_t^{raw}a_t,\quad r_t=P_t^*/P_{t-1}^*-1,\quad
+M_t=C_t^{raw}S_t,\quad turn_t=V_t/S_t.
+$$
 
-All expected returns, variances and objective costs use daily units:
+其中 a 为后复权因子，S 为来源声明的股数。风格和信号的原始定义：
 
-$$\max_w \alpha_t^\top w-\lambda w^\top\Sigma_t w
--\gamma TC(w-w^{\mathrm{pre}}_t).$$
+| 列 | 原始公式 |
+|---|---|
+| size | ln(M_t) |
+| momentum | ln(P*_(t−21))−ln(P*_(t−126)) |
+| volatility | std(r_(t−62),…,r_t)，ddof=1 |
+| liquidity | ln(mean(turn_(t−20),…,turn_t)) |
+| alpha | −[ln(P*_t)−ln(P*_(t−5))] |
 
-Long-only has $\mathbf1^\top w=1,w\ge0$; long-short has net zero with symmetric
-position bounds. Other controls:
+market_cap 和所有这些特征随后整体滞后一交易日，记录 feature_asof；当前 return 不滞后。每股去掉固定预热 127 行，处理后本地面板为 2022-07-15—2023-12-29、357 日×60 股=21,420 行。随后还需风险回归预热。评价决策从 2023-01-03 开始，后续日收益共 241 期。
 
-$$\|w\|_1\le G,\quad \|w-w^{\mathrm{pre}}\|_1\le\tau,$$
-$$|X_{\rm industry}^\top(w-w_b)|\le\delta_I,\quad
-|X_{\rm style}^\top(w-w_b)|\le\delta_S,$$
-$$(w-w_b)^\top\Sigma_t(w-w_b)\le TE_{\rm daily}^2.$$
+价格收益是公司行动的复权代理，没有单独核对每笔分红、送转和结算现金。alpha 是固定五日反转管线信号，不能仅凭它被使用就称为已发现有效 alpha。
 
-Annual TE is divided by $\sqrt{252}$, using configurable annualization.
-Tracking error is implemented as the equivalent normalized second-order-cone norm
-constraint. The nonlinear cost is convex; `problem.is_dcp()` is checked.
-A global objective multiplier and trade-unit scaling improve numerical conditioning
-without altering economic parameters. Clarabel tolerances are explicit in YAML.
+### 信号到预期收益
 
-Every solution undergoes independent feasibility checks. Weights are never clipped
-or renormalized after solving. Infeasible/failed solves raise an exception;
-`optimal_inaccurate` is logged and retained, subject to feasibility validation.
-Feasibility alone does not prove optimality. Constraint slacks and binding frequencies
-are saved. Position and exposure constraints hold at rebalance decisions;
-holdings can drift beyond them before the next rebalance, which is diagnosed.
+默认先在当日截面做 MAD 截尾，再标准化：
 
-### Transaction Cost
+$$
+x^{clip}=\operatorname{clip}(x,m-5\times1.4826MAD,m+5\times1.4826MAD),\qquad
+\mu_i=0.0006\,z_i.
+$$
 
-$$TC(\Delta)=c_1\sum_i|\Delta_i|+c_2\sum_i|\Delta_i|^{3/2}.$$
+m 为中位数、MAD 为绝对偏差中位数，z 使用总体标准差；风险项目 MAD 为零时返回中位数常数。固定 0.0006 表示“每一个 z 分数对应 6 bp 日预期收益”的事前尺度假设，不是从当前评价样本估计出的校准关系。
 
-Linear-only and nonlinear models are supported. Optimization may disable impact
-while realized accounting retains it. Costs are fractions of pre-trade NAV, and
-turnover is **one-way L1**, not half-L1. The impact coefficient is reduced form:
-this is not an ADV/participation-rate capacity model.
+若开启中性化，回归到截距、行业和指定风格，取残差后再 z 标准化、乘同一尺度。raw_input、raw_alpha、neutralized_alpha 和 selected_alpha 都保留。
 
-Optimization estimates cost using target-minus-pretrade weights. Exact accounting
-funds fees by solving for post-cost capital fraction q:
+若输入本来就是历史独立校准的 expected_return，则必须使用相应契约及 input_mode=expected_return，禁止再次截尾或按 score 缩放；否则会丢失原来的收益单位。开盘和收盘收益契约还须分别匹配引擎。
 
-$$q+TC(qw-w^{\mathrm{pre}})=1,\qquad
-R_{\rm net}=q(1+w^\top r_{t+1})-1.$$
+### 风险模型
 
-Thus actual trades $\Delta=qw-w^{\mathrm{pre}}$ can differ slightly from the
-turnover-capped target differences; both are saved. Initial cash deployment is
-exempt from the target-turnover cap but pays fees. This avoids hidden fee borrowing.
-Cash earns zero; long-short research omits stock borrow and funding costs.
+#### 暴露矩阵与横截面回归
 
-### Backtest
+暴露矩阵 X_t 包含市场截距、六行业中的五个虚拟变量，以及当日标准化的 size、momentum、volatility、liquidity。删除一个行业是为避免与截距完全共线；行业约束时重建完整六行业矩阵。
 
-Walk forward: update the as-of risk snapshot; preprocess current alpha; solve or
-hold drifted positions; pay costs; earn next-period return; update NAV and holdings.
-Weekly/monthly rebalance at the first available session of each calendar period.
+每次先用前一天暴露解释当天已实现收益：
 
-Gross wealth compounds gross returns on the **same weights generated by the net
-path**; it is not a separate counterfactual portfolio with different gross holdings.
-All four primary comparisons share the same warmup, dates, universe and ex-post
-costs. The fee-free benchmark is daily equal-weight for long-only and cash for
-dollar-neutral long-short. Rank baseline is deliberately unconstrained; comparisons
-measure the complete construction policy, not an isolated optimizer treatment.
+$$
+r_t=X_{t-1}f_t+\epsilon_t,\qquad
+\hat f_t=\arg\min_f\sum_i\omega_{i,t-1}(r_{i,t}-X_{i,t-1}f)^2.
+$$
 
-### Attribution
+WLS 权重为 M_i^0.5，再除以截面均值；数值求解把设计矩阵和响应各乘权重平方根。因此矩阵变换乘子相当于市值四次方根，不能重复解释为再加一次市值权重。
 
-$$R_{\rm net}=q\,w^\top X_tf_{t+1}
-+q\,w^\top\hat\epsilon_{t+1}-TC.$$
+停牌证券不参与该日横截面拟合，但持仓和残差网格保留。用秩揭示最小二乘检查可识别性，保存秩、条件数和加权 R²。
 
-Active attribution uses $qw-w_b$. The residual contains alpha and noise:
-factor/specific accounting does **not** identify causal alpha. A separately labeled
-forecast split reports alpha forecast and residual-after-forecast; their sum is
-specific contribution. Only synthetic truth supports true factor/alpha/noise
-attribution. Content hashes prevent attaching unrelated truth to a real panel.
+#### 因子协方差与特异风险
 
-Cumulative P&L contribution is $\sum_t NAV_{t-1}c_{k,t}$, not independent
-component compounding. Both daily and cumulative ledgers reconcile to realized NAV.
+至少 63 次实际回归后才产生风险快照，最多使用最近 126 日。默认 EWMA 衰减 λ=0.94。由旧到新的标准化权重为 a_k∝λ^(n−1−k)，Σa_k=1。
 
-Risk decomposition is
+$$
+\bar f=\sum_k a_k f_k,\qquad
+F_t=\frac{\sum_k a_k(f_k-\bar f)(f_k-\bar f)^\top}{1-\sum_k a_k^2}.
+$$
 
-$$w^\top\Sigma w=(X^\top w)^\top F(X^\top w)+\sum_i w_i^2d_i.$$
+这是一种有限窗口、去加权均值并有修正分母的估计，不是无限递归未去均值二阶矩。sample 模式则用 ddof=1 样本协方差。
 
-Signed Euler factor contributions are $b_j(Fb)_j$; asset contributions are
-$w_i(\Sigma w)_i$. They add to **variance**. Factor hedges may contribute negatively.
-Any full-covariance numerical repair is shown as a separate adjustment.
+每股特异残差方差 v_i 用相同 EWMA 方法估计，再向当日截面中位数收缩：
 
-## Look-Ahead Bias Prevention
+$$
+d_i=\max\{0.85v_i+0.15\operatorname{median}_j(v_j),10^{-6}\}.
+$$
 
-```text
-information through t -> decision weight_t -> realized return_(t+1)
-return_t regression uses exposure_(t-1) and market_cap_(t-1)
-risk forecast_t uses only factor/specific returns ending at or before t
-```
+#### 股票风险矩阵与数值修复
 
-No global fitted standardization, future sector discovery, implicit filling,
-or full-sample historical risk estimation occurs. Validation inspects the input
-contract but never selects a surviving asset subset. First-stage support is a
-balanced panel: additions, delistings and suspensions fail until an event policy
-exists. This policy is a declared limitation, not an empirical survivorship remedy.
+当日快照预测下一日风险：
 
-`test_no_lookahead.py` mutates future returns, alpha and exposure values and asserts
-**exactly unchanged** earlier/current weights and risk matrices. Prefix estimates
-also equal full-run as-of estimates. Accounting explicitly checks decision dates
-precede realization dates.
+$$
+\Sigma_t=X_tF_tX_t^\top+D_t,\qquad D_t=\operatorname{diag}(d_i).
+$$
 
-A dated row is not proof of availability. Upstream real fundamentals must use
-publication timestamps and revision histories. The idealized post-observation
-decision boundary assumes immediate reallocation before the next return period.
-A real close-derived signal requires an explicit execution lag and executable
-return alignment; this simulator does not claim to implement that market plumbing.
+矩阵先检查有限值和对称性；实质不对称直接报错。对称矩阵特征分解后，对小于 10^−10 的特征值截到下限。修复前后特征值、最小值、条件数与修复标志均保存，不能静默把病态风险矩阵当正常结果。
 
-## Experiments
+### 约束优化
 
-The full one-at-a-time YAML grid covers risk aversion, cost penalty, 2%/5%/10%
-caps, sample/EWMA risk, raw/neutral alpha and daily/weekly/monthly rebalance.
-All grid rows, including failures, are exported. There is no best-parameter selection.
+[optimizer.py](src/risk_aware_portfolio/portfolio/optimizer.py) 最大化：
 
-Performance uncertainty uses a fixed-seed circular moving-block bootstrap for
-Sharpe and Bartlett Newey-West/HAC mean-return tests. The three predeclared baseline
-comparisons use Holm adjustment. These test mean differences, not Sharpe differences.
-Bootstrap block length and HAC lags are declared in configuration, not optimized.
+$$
+\max_w\ \mu^\top w-\lambda_r w^\top\Sigma w-\gamma TC(w-p).
+$$
 
-## Results
+这里风险项没有额外的 1/2。p 是价格变化后、此次调仓前的持仓权重，不是上次下单权重。默认 λ_r=5、γ=1。
 
-Fixed-seed synthetic evaluation; 60 assets and 251 realized
-periods, 2020-04-01 through 2021-03-17.
-The sample, costs and parameters were declared in `configs/base.yaml` before evaluation.
-All portfolios pay the same ex-post cost model. The rank baseline has no optimizer
-constraints; this comparison therefore evaluates the combined construction policy.
+| 约束 | 当前真实配置 |
+|---|---|
+| 预算与方向 | Σw_i=1，w_i≥0 |
+| 单股 | w_i≤0.03 |
+| 毛敞口 | Σ\|w_i\|≤1 |
+| 换手 | Σ\|w_i−p_i\|≤0.30；初始部署豁免此上限 |
+| 行业 | 每个行业相对等权基准的主动权重绝对值≤0.10 |
+| 风格 | 每个标准化风格的主动暴露绝对值≤0.30 |
+| 跟踪误差 | sqrt[(w−b)ᵀΣ(w−b)]≤0.12/sqrt(252) |
 
-| portfolio | annualized_return | annualized_volatility | sharpe | max_drawdown | average_turnover | total_transaction_cost |
-| --- | --- | --- | --- | --- | --- | --- |
-| Baseline | 0.1900 | 0.1044 | 1.7191 | -0.0555 | 0.2409 | 0.0649 |
-| Risk-Aware Portfolio | 0.1774 | 0.0796 | 2.0924 | -0.0408 | 0.0638 | 0.0129 |
-| Risk-Aware + TC | 0.1896 | 0.0794 | 2.2278 | -0.0435 | 0.0260 | 0.0049 |
-| Neutralized Alpha Portfolio | 0.1385 | 0.0771 | 1.7212 | -0.0512 | 0.0315 | 0.0059 |
-
-Annualized return is geometric; Sharpe uses daily arithmetic mean and sample
-volatility, zero risk-free rate. Turnover is one-way L1 actual trades / pre-trade
-NAV, including initial deployment. Total cost sums fee fractions; exact cumulative
-NAV drag appears in the linked attribution ledger.
-
-Risk-Aware + TC has mean forecast annual volatility **8.15%**
-versus realized gross volatility **7.94%**. Mean squared
-daily return / predicted variance is **1.005** (a calibration
-diagnostic, not a test of strategy profitability). Mean factor share of variance
-is **86.8%**.
-
-There were **51** optimization decisions, including **5**
-`optimal_inaccurate` solutions. Feasibility is independently checked; inaccurate
-status is retained and is not an optimality certificate. The experiment suite
-contains **21** declared cases with **0** failures; every case is retained.
+采用 CLARABEL。目标整体乘 10,000 改善数值精度，不改变最优解。求解后独立复算每条约束余量，容差 2×10^−6；失败、不合法状态或不可行会报错，不能通过事后裁剪权重掩盖约束违例。
 
-Paired HAC mean net-return differences against the baseline:
-
-| portfolio | mean | hac_t_stat | p_value | holm_p_value |
-| --- | --- | --- | --- | --- |
-| Risk-Aware Portfolio | -0.0001 | -0.2260 | 0.8212 | 1.0000 |
-| Risk-Aware + TC | -0.0000 | -0.0409 | 0.9674 | 1.0000 |
-| Neutralized Alpha Portfolio | -0.0002 | -0.6691 | 0.5035 | 1.0000 |
-
-These are asymptotic HAC tests of mean return differences, not tests of Sharpe
-improvement. Holm adjustment covers the three declared baseline comparisons;
-parameter-grid outcomes are descriptive and are not used to select a winning strategy.
-See `outputs/tables/performance_summary.csv` for block-bootstrap Sharpe intervals.
-One synthetic seed and about one evaluation year cannot establish empirical alpha
-or investment performance. Positive or negative outcomes are both retained.
-
-
-![Net comparison](outputs/figures/cumulative_net_comparison.png)
-![Gross versus net](outputs/figures/cumulative_gross_vs_net_return.png)
-
-## Risk Model Diagnostics
-
-Tables record asset/factor conditioning, eigenvalues, Frobenius covariance changes
-and regression fit. `covariance_method_comparison.csv` compares sample/EWMA
-eigenvalues, effective observation counts, conditioning, stability and known DGP
-factor-covariance error on identical dates. One-step calibration uses gross return squared / predicted
-variance and QLIKE. Forward calibration freezes the decision-date weights for the
-next 21 sessions; ex-post risk bins and overlapping windows are descriptive.
-They are never fed back into portfolio construction.
-
-Plausible total portfolio risk calibration does not establish accurate recovery of
-the true factor covariance. Factor-return estimation noise and alpha absorption
-affect the component estimates. The recovery table preserves these errors rather
-than adjusting the DGP to make them smaller.
-
-![Risk calibration](outputs/figures/predicted_vs_realized_risk.png)
-![Conditioning](outputs/figures/covariance_condition_number.png)
-
-## Portfolio Diagnostics
-
-Reports include annual return/volatility, Sharpe, drawdown, Calmar, turnover, costs,
-active return, TE, IR, gross/net, maximum position, binding frequency and solver status.
-$1/\sum_iw_i^2$ is reported as requested; gross-normalized effective positions are
-also saved. This concentration statistic does not count independent risk bets.
-
-All industry/style exposure, Euler risk contribution and concentration ledgers are
-available. Local sensitivity freezes risk and prior holdings, perturbs alpha by a
-predeclared small amount, and measures L1 weight response. Full-path stress distance
-also includes subsequent drift and turnover effects.
-
-![Concentration](outputs/figures/portfolio_concentration.png)
-![Attribution](outputs/figures/factor_attribution.png)
-
-## Robustness Tests
-
-Five stress cases are always retained: alpha noise, PSD-preserving covariance
-perturbation, higher fees, higher impact/liquidity costs, and a volatility shock
-during the final third of the sample. The latter changes realized returns from the
-event onward; the as-of model adapts only after observing those returns.
-
-Full-path mean/max L1 weight instability, concentration, risk and solver statuses
-are saved. Local alpha sensitivity uses frozen inputs. Small forecast changes can
-move bounds substantially when expected-return differences are small or covariance
-directions are weakly identified. Constraints control behavior but cannot repair
-bad expected returns.
-
-## Repository Structure
-
-```text
-configs/base.yaml           # all economic and statistical research choices
-data/{raw,interim,processed}
-src/risk_aware_portfolio/
-  data/ preprocessing/ risk/ portfolio/ costs/ backtest/
-  attribution/ diagnostics/ reporting/ utils/
-scripts/
-  prepare_data.py estimate_risk_model.py run_backtest.py
-  generate_report.py verify_notebooks.py
-tests/                     # data, factor truth, covariance, constraints,
-                           # self-financing accounting, attribution, future perturbations
-notebooks/01...04           # thin exploration/report consumers, no core engine
-README.md                methods and research tradeoffs
-outputs/{figures,tables,backtests,logs}
-outputs/research_report.md  # full measured experiment appendix
-```
-
-Per-run manifests store input/alpha SHA256, exact configuration, source hashes,
-lockfile and package versions. Reporting rejects stale input, config or code.
-Generated heavy datasets and backtest ledgers are gitignored; figures/tables remain
-reviewable portfolio artifacts. JSON truth metadata is generated locally.
-
-## Reproduction
-
-For A-share empirical validation, read [the real-data workflow](README.md)
-and [the measured empirical report](outputs/ashare/research_report.md). It uses an optional
-AKShare extra, a fixed basket, explicit suspension handling and a separate output directory.
-
-Windows **CMD**, Python **3.12**, `uv`; no Conda:
-
-```cmd
-cd risk_aware_portfolio
-uv sync
-uv run pytest
-uv run python scripts\prepare_data.py
-uv run python scripts\estimate_risk_model.py
-uv run python scripts\run_backtest.py
-uv run python scripts\generate_report.py
-uv run python scripts\verify_notebooks.py
-uv run ruff check .
-uv run ruff format --check src scripts tests
-```
-
-`uv.lock` pins the environment; `uv sync --locked` enforces it.
-Select the project `.venv` interpreter when opening notebooks in VSCode.
-Report generation runs every declared experiment and stress, then creates 300-DPI
-PNG plus vector SVG figures and CSV tables. `--skip-experiments` can reuse only
-provenance-matched experiments. All scripts accept `--config configs\base.yaml`.
-
-For real/external data, set `data.input_path` and optionally `data.alpha_path`,
-then validate using `prepare_data.py --existing` before the remaining commands.
-Do not invoke synthetic generation on your real-data path.
-
-Key review targets:
-
-- `outputs/tables/performance_summary.csv`
-- `outputs/tables/risk_summary.csv`
-- `outputs/tables/attribution_summary.csv`
-- `outputs/tables/robustness_summary.csv`
-- `notebooks/04_final_report.ipynb`
-
-## Limitations
-
-- Synthetic alpha is deliberately present; simulation cannot establish empirical alpha.
-- One seed and a short evaluation sample imply substantial performance uncertainty.
-- Balanced-universe support does not handle real selection, delisting or stale-price bias.
-- Availability timestamps, corporate actions, execution delay and exchange calendars
-  must be supplied in a production data/execution layer.
-- Diagonal specific covariance misses residual dependence and changing factor structure.
-- Forecast scale is assumed, not learned from a historical training/calibration stage.
-- NAV-based impact omits portfolio size, ADV, spreads and market capacity.
-- Cash rate, short borrow, financing, dividends/corporate actions and execution rounding
-  are simplified or omitted; inputs must be consistently defined total returns.
-- Exposure limits can be breached by holdings drift between rebalances.
-- Target turnover and actual fee-funded trade turnover differ slightly.
-- Forecast alpha attribution is an accounting proxy; factor and alpha premia overlap.
-- `optimal_inaccurate` feasibility checks do not certify optimality.
-
-## Future Work
-
-Add real point-in-time integration with Robust Alpha Discovery; rolling out-of-sample
-score-to-return calibration; dynamic universe/event accounting; benchmark histories;
-ADV-aware capacity and borrow/funding models; factor shrinkage and residual clustering;
-holding-period execution scheduling; robust optimization and model uncertainty;
-multi-seed Monte Carlo and regime-level validation; and documented approved
-infeasibility/recovery policies.
-
-Primary implementation references:
-[CVXPY DCP rules](https://www.cvxpy.org/tutorial/dcp/index.html) explain the convexity
-checks used here; [uv project workflow](https://docs.astral.sh/uv/guides/projects/)
-documents dependency resolution and environment reproduction. This is a Barra-style
-research model, not an MSCI Barra replication or licensed implementation.
-
-
-## V3 历史数据与开盘账本
-
-公共源文件在相邻 Alpha `data/historical_v3/range`，字段为 `raw_open/raw_close`、实际股数/人民币金额、独立交易所日历及可空状态；不能直接当旧 close-to-close 风险面板输入。ML 按 `ashare-open-events-v3` 桥接成事件数据，本项目在自己的环境运行。未认证历史时间、涨跌停、买卖资格、行业、市值及现金股数事件保留缺失；当前数据 EXPLORATORY_ONLY，不能产生正式组合绩效。
-
-开盘订单股数在上次决策冻结，卖出后按现金分配买单，部分成交和拒单保留；T+1 库存单独跟踪。公司行动要求真实现金与股数事件，复权比例不构造现金收入。停牌/未知行动/退市无结算时库存保留，无法可靠估值的 NAV 留空；有效区间计数与完整绩效分开。约束不事后裁剪或松弛，优化目标约束和实际成交漂移分别记录。
-
-历史样本、来源、验收与冻结协议见[总 README](../README.md)。`reporting/research_report.py` 只生成独立实验报告，运行实验不会覆盖这份维护的 README；已删除重复 README 模板。
+约束作用于调仓目标。持有期间价格漂移后，单股权重可能超过 3%；结果表的 maximum_position 因而可能高于目标上限。应结合调仓日 solver_status 和约束余量判断。
+
+### 交易成本与自融资
+
+当前日频成本为：
+
+$$
+TC(\Delta)=\frac{c}{10^4}\sum_i|\Delta_i|
++\frac{s_t}{10^4}\sum_i\max(-\Delta_i,0)
++\eta\sum_i|\Delta_i|^{3/2}.
+$$
+
+c=5 bp，η=0.002；配置中的历史卖出税参数为 2022-01-01 起 10 bp、2023-08-28 起 5 bp，按执行日期选择。这里说明的是该历史实验配置，不代替其他市场、日期或账户的费率输入。冲击是净值权重的简化模型，没有 ADV/参与率容量含义。
+
+优化使用 Δ=w−p 的凸惩罚；实际记账须考虑费用本身减少投资资本，令 q 满足：
+
+$$
+q+TC(qw-p)=1,\quad \Delta^{actual}=qw-p.
+$$
+
+随后：
+
+$$
+R^{net}=q(1+w^\top r)-1,\qquad
+p_i^{next}=\frac{w_i(1+r_i)}{1+w^\top r}.
+$$
+
+真实换手记录 Σ|Δactual_i|，不是半 L1。非调仓日不收费，权重自然漂移。例：空仓满仓部署且只有 5 bp 线性费，q=1/1.0005；不能先用全部资本买入、再额外扣费形成隐藏负现金。
+
+实现见 [accounting.py](src/risk_aware_portfolio/backtest/accounting.py) 和 [transaction_cost.py](src/risk_aware_portfolio/costs/transaction_cost.py)。该入口在 t 日确定权重，用 t+1 日收盘收益推进账本。
+
+### 归因与风险诊断
+
+实现收益可分解为 r=Xf+ε。费用后资本比例为 q，则：
+
+$$
+R^{net}=q\,w^\top Xf+q\,w^\top\epsilon-TC.
+$$
+
+alpha_forecast=q wᵀμ 是事前预测，不是已经识别出的因果 alpha。为了核对账本，specific_after_alpha=q wᵀ(ε−μ)，所以两者相加仍为特异收益。
+
+累计归因不是每个分量单独复利，而是每期分量乘期初净值后累加：
+
+$$
+PnL_j(T)=\sum_{t=1}^{T}NAV_{t-1}\,contribution_{j,t},\qquad
+\sum_jPnL_j(T)=NAV_T-1.
+$$
+
+风险拆为因子方差 (Xᵀw)ᵀF(Xᵀw)、特异方差 Σw_i²d_i，并单列 PSD 修复可能引入的方差调整。股票对总波动的贡献为 w_i(Σw)_i/sqrt(wᵀΣw)。
+
+还检查预测方差对实际收益波动、风险分桶、行业/风格暴露、权重集中度、约束触及频率、成本和参数扰动。Sharpe、最大回撤等只在完整连续收益链上解释。
+
+### 输出与已有结果
+
+同一历史日历上比较排序 Baseline、风险优化、风险+成本、以及中性化信号的风险+成本版本。排序 Baseline 持有最高 20% 约 12 股，未套用优化器的 3% 单股限制，因此不是风险预算完全相同的对照。
+
+[performance_summary.csv](outputs/ashare/tables/performance_summary.csv) 记录的历史净年化收益约为 −6.50%、6.42%、9.13%、11.65%；这反映集中度、风险约束、中性化与交易成本处理的共同作用。不能只据这些数值断言发现独立 alpha；配对主动收益推断及覆盖须同时看。
+
+| 产物 | 应查看什么 |
+|---|---|
+| data/raw/ashare/data_manifest.json | 原始文件哈希、股票池、来源和限制 |
+| outputs/ashare/risk_model/ | 因子/特异收益、每日暴露和风险快照 |
+| outputs/ashare/backtests/ | 目标/交易前权重、收益、暴露、信号、归因、求解器诊断的 Parquet |
+| [performance_summary.csv](outputs/ashare/tables/performance_summary.csv) | 收益、波动、回撤、换手、费用和配对推断 |
+| outputs/ashare/tables/ | risk_calibration、risk_contributions、industry/style exposures、solver_status、weight_sensitivity |
+| [no_lookahead_checks.csv](outputs/ashare/tables/no_lookahead_checks.csv) | 实际面板前缀与未来扰动的权重逐值一致性 |
+
+### 运行与复核
+
+在本目录使用 Python 3.12：
+
+~~~powershell
+uv --directory .. sync --locked --dev
+~~~
+
+首次采集或明确重建真实面板：
+
+~~~powershell
+..\.venv\Scripts\python.exe scripts\fetch_ashare_data.py --config configs\ashare.yaml
+~~~
+
+已有缓存时验证输入并运行真实样本研究：
+
+~~~powershell
+..\.venv\Scripts\python.exe scripts\prepare_data.py --existing --config configs\ashare.yaml
+..\.venv\Scripts\python.exe scripts\validate_ashare.py --config configs\ashare.yaml
+~~~
+
+prepare_data 默认不带 --existing 会生成合成面板；验证已有真实文件时必须显式带该参数。base.yaml 用于工程样本，输出与真实实验分开。
+
+风险核验比较历史前缀和未来行情扰动后的过去权重，并检查约束、成本、净值及归因恒等式。

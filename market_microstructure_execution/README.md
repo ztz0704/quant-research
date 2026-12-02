@@ -1,269 +1,335 @@
-# Market Microstructure & Execution
+# 微观结构与执行
 
-**Limit Order Book Signals, Short-Horizon Prediction, Transaction Costs and Optimal Execution**
+本项目从逐笔委托及成交/撤单消息重建盘口，预测短周期价格变化，再在延迟、容量、费用和库存约束下回放成交。Almgren–Chriss 模块以父订单和时间预算为输入，输出执行轨迹和解析成本。
 
-Python 3.12 / uv research using **real historical A-share messages**: **000400.SZ, 2022-06-01**, reconstructed into a five-level book. Synthetic data support engineering tests and are isolated from empirical results.
+## 从哪条实验开始
 
-**快速查看：**[完整研究报告及 33 张图](outputs/research_report.html)、[Markdown 报告](outputs/research_report.md)、[阶段记录](README.md)、[产物核对](outputs/tables/verification_summary.json)。本机已有原始数据、运行结果和四本 notebook，主流程无需数据账号。
+| 想做什么 | 数据及入口 | 跑完先看 |
+|---|---|---|
+| 衡量同一笔母单拆成几批更便宜 | 2026 年 5 月沪深六股的五档快照，运行 `run_parent_execution.py` | [拆单成本表](outputs/parent_execution/comparison.csv) |
+| 从逐笔数据重建盘口、训练方向模型和回放成交 | 2022-06-01 深市单股消息，从 `reconstruct_public_sample.py` 开始，按[运行顺序](#9-运行顺序和产物)往下走 | [重建审计](outputs/tables/reconstruction_audit.json)、[样本外预测](outputs/tables/model_oos_summary.csv)、[模拟损益](outputs/tables/execution_summary.csv) |
+| 研究冲击成本与库存风险如何影响计划 | `run_optimal_execution.py` 读取单股实验首折训练盘口与配置中的父单参数 | [解析成本与轨迹比较](outputs/tables/optimal_execution_summary.csv) |
 
-The central finding is a distinction: this stock-day has OOS predictive information, but an empty cash-stock account cannot complete same-day buy/sell round trips under T+1. Positive marked PnL primarily reflects held-stock appreciation. The logistic taker also trails a constant-long benchmark. This is not evidence of a deployable high-frequency strategy.
+首次在仓库根目录打开 PowerShell，进入本项目。后续命令从本项目目录运行。多日母单实验的数量、时间窗口、拆单计划和费率写在[回放实现](src/market_microstructure/optimal_execution/parent_replay.py)中。单日模型与回测读取 [base.yaml](configs/base.yaml)，两份原始逐笔文件的版本由 [public_sample.yaml](configs/public_sample.yaml) 固定。
 
-## Motivation
+~~~powershell
+Set-Location .\market_microstructure_execution
+uv --directory .. sync --locked --dev
+~~~
 
-Prediction and execution profitability answer different questions. The framework follows a signal through quotes, latency, fills, inventory, costs and a reconciled cash ledger. Unavailable statistics and failed sources are recorded explicitly. Its purpose is a reviewable Quantitative Researcher portfolio.
+## 五分钟母单执行成本
 
-```mermaid
-flowchart LR
-    A[Real order/trade messages] --> B[Causal reconstructed LOB]
-    B --> C[Features and separate future labels]
-    C --> D[Purged walk-forward models]
-    D --> E[OOS signals]
-    E --> F[Latency and fills]
-    F --> G[Cash, inventory and costs]
-    G --> H[Marked PnL and diagnostics]
-```
+在 2026 年 5 月 6 日至 29 日的公开五档快照上，比较五分钟内等量释放 2 批或 10 批的主动成交计划。6 股、18 日共 531,531 条原始快照。4,860 个预定窗口中，4,811 个具有合格的起止报价，每个窗口各模拟一个独立买单和一个有可售库存的卖单。两种计划共享起止时间、母单数量、盘口与费率。[行情来源](https://huggingface.co/datasets/cooronxon/AShareTickData) · [逐文件版本与哈希](outputs/parent_execution/sources.json) · [覆盖表](outputs/parent_execution/coverage.csv)
 
-## Research Questions
+| 母单股数 | 10 批平均成本 | 2 批平均成本 | 2 批节省 | 取消最低佣金后 2 批节省 |
+|---:|---:|---:|---:|---:|
+| 1,000 | 22.11 bp | 9.79 bp | 12.32 bp | −0.21 bp |
+| 5,000 | 9.73 bp | 8.75 bp | 0.98 bp | −0.26 bp |
+| 10,000 | 8.75 bp | 8.62 bp | 0.13 bp | −0.22 bp |
 
-Does imbalance predict future mid movement? Do spread, depth and microprice add information? Which features are stable? Can prediction survive costs? How do maker fills, adverse selection, volatility/liquidity regimes, signal decay and latency alter the outcome? Can optimal execution improve the cost-risk trade-off?
+1,000 股是主对照，大单是后续规模敏感性检查。表中每个交易日等权。按连续三个交易日为块重采样，1,000 股平均节省的 95% 区间为 [12.13, 12.52] bp。把对手方一档可用深度从 10% 收紧至 5%，节省仍为 11.73 bp。股票间存在差异，例如 300274 的卖单平均多花 0.54 bp。对 10,000 股母单，2 批与 10 批的平均成交比例分别为 98.06% 和 98.35%。[成本对照与成交量](outputs/parent_execution/comparison.csv) · [分股票与方向](outputs/parent_execution/by_asset_side.csv)
 
-The [report](outputs/research_report.md) answers all ten requested questions and states the limits of each inference.
+![不同母单规模和最低佣金下的拆单成本差异](outputs/parent_execution/schedule_cost.png)
 
-## Market Microstructure Background
+窗口从 09:35 和 13:05 起按五分钟排列，最后一组分别在 11:30 和 14:55 截止。起止中间价取当时最近一条双边有效且不超过六秒的快照。买卖方向各自独立回放，各批在等长时间段中点释放，最早一秒后按下一有效报价尝试，按百股取整，未成交数量继续参与后续尝试至截止。每次有成交的尝试按一笔独立委托计费，因此实际付佣笔数可能多于释放批数。假定资金或已结算库存充足，历史行情不受模拟订单影响。
 
-For best bid $b$, ask $a$ and displayed sizes $V_b,V_a$:
+成本为相对起始中间价的成交价差、费用及剩余股数按截止中间价计算的机会成本之和，除以母单起始金额。滑点为固定 0.1 bp 加成交量占对手一档深度比例乘 1 bp，另计该比例平方根乘 1 bp 的冲击。佣金为成交金额的 3 bp，每笔最低 5 元，双边过户费 0.1 bp，卖出另计 5 bp。所有费率、盘口可用比例及传输延迟均为模拟假设。18 个交易日来自同一个月份。
 
-$$m=(a+b)/2,\quad s=a-b,\quad s_{bps}=10^4s/m,\quad I_1=(V_b-V_a)/(V_b+V_a).$$
+**首次下载。** 下载器读取固定版本的元数据，将 108 个 Parquet 保存到 `data/raw/mirro_ex/L1_snapshot/日期/`，并生成 `outputs/parent_execution/sources.json`。终端显示 `Verified 108 files` 表示文件内容已通过校验。原站连接超时时，可把下载命令改为 `..\.venv\Scripts\python.exe scripts\fetch_execution_quotes.py --endpoint https://hf-mirror.com`。两条命令使用同一固定版本和文件身份。
 
-Mid is a reference value. An immediate buyer pays ask and seller receives bid; crossing a round trip consumes spread before fees or adverse movement. K-level imbalance uses weighted bid/ask size sums. Equal weighting and distance decay are supported, with weights $1/(1+\text{distance from best}/s)$ separately on each side. Zero total depth gives neutral imbalance.
+~~~powershell
+..\.venv\Scripts\python.exe scripts\fetch_execution_quotes.py
+~~~
 
-$$\text{microprice}=\frac{V_a b+V_b a}{V_a+V_b},\qquad
-\text{deviation}=\text{microprice}-m.$$
+**从缓存回放并读取主结果。** 已有文件和清单时从此处开始；回放入口会再次校验本地文件的 SHA256。股票日数据缺失或报 `Changed quote file` 时，重新运行下载器校验并补齐缓存。
 
-Larger bid size shifts microprice toward ask. It is a quote estimator, not an executable price or a calibrated efficient-price oracle. With zero depth it defaults to mid. Five-level depth is the sum of displayed quantities on both sides.
+~~~powershell
+..\.venv\Scripts\python.exe scripts\run_parent_execution.py
+Import-Csv .\outputs\parent_execution\comparison.csv |
+    Where-Object { $_.parent -eq '1000' -and [double]$_.cap -eq 0.1 } |
+    Format-Table metric, ten, two, ten_minus_two, ci_low, ci_high
+~~~
 
-Primary motivation: [Gould and Bonart on imbalance](https://arxiv.org/abs/1512.03492), [Cont, Kukanov and Stoikov on order flow](https://arxiv.org/abs/1011.6402). Their empirical findings are not assumed to hold for this dataset.
+先读 `shortfall_bp`。它给出相对起始中间价的总执行成本，`ten_minus_two` 为正表示 2 批节费。再读 `zero_floor_bp`，它沿用相同成交、按比例佣金和其他费用，只去掉单笔最低佣金。`filled` 是每笔母单平均成交股数，除以 `parent` 才是成交比例。`commission_yuan` 的单位为元。
 
-## Data
+若要检查均值来自哪些股票，可打开 [by_asset_side.csv](outputs/parent_execution/by_asset_side.csv)，`side=1` 为买、`side=-1` 为卖；`positive_share` 是 2 批成本较低的配对比例。该表和[逐日结果](outputs/parent_execution/daily.csv)对应 1,000 股、10% 深度上限的主情景。每种规模与容量对应的逐笔母单结果保存在 [parent_orders.parquet](outputs/parent_execution/parent_orders.parquet)。[已实现的固定盘口与未成交情形测试](tests/test_parent_replay.py)
 
-| Item | Primary experiment |
-| --- | --- |
-| Security / date | 000400.SZ / 2022-06-01 |
-| Source | Public SZSE order/transaction messages |
-| Pinned commit | `12c60567d4a20aece2dd6e27f63e30339ec233e7` |
-| Replay scope | 222,651 messages for the predeclared main-board stock |
-| Accepted snapshots | 14,179, five levels, one-second grid |
-| Crossed states excluded | 41, or 0.2883% of 14,220 continuous-session endpoints |
-| Missing order references / over-reductions | 0 recorded |
-| OOS rows | 10,500/model, 10,490 labeled at the main horizon |
-| OOS coverage | 10:20:08–14:45:38 Asia/Shanghai; complete test windows |
-| Independent official snapshot reconciliation | Unavailable |
+## 1. 输入、处理与输出
 
-The [published sample](https://github.com/Agnes252/LOB-Reconstruction/tree/12c60567d4a20aece2dd6e27f63e30339ec233e7/data_test) is fetched with Python Requests and parsed with pandas. [Pinned configuration](configs/public_sample.yaml) and [manifest](outputs/tables/public_sample_manifest.json) record SHA-256. Raw CSVs remain local and are Git-ignored; unrestricted redistribution rights are not assumed.
+| 阶段 | 输入 | 输出 | 入口 |
+|---|---|---|---|
+| 重建 | data/raw/szse_public/ 的 orders.csv、trans.csv | data/raw/ashare_orderbook.parquet 和重建审计 | [reconstruct_public_sample.py](scripts/reconstruct_public_sample.py) |
+| 校验与特征 | 原始盘口 Parquet、盘口层数和窗口配置 | data/processed/ashare_orderbook.parquet、ashare_features.parquet 和数据审计 | [prepare_data.py](scripts/prepare_data.py) · [build_features.py](scripts/build_features.py) |
+| 时序训练 | 盘口特征、未来中间价标签、训练与验证窗口 | data/processed/predictions.parquet、逐折模型、折边界和预测诊断 | [train_signal.py](scripts/train_signal.py) |
+| 执行回放 | 盘口与样本外分数，延迟、参与率、费用和账户参数 | outputs/backtests/ 对应模式的 orders、fills、events、closed_lots Parquet，以及执行与损益表 | [run_backtest.py](scripts/run_backtest.py) |
+| 最优执行 | 父订单股数、时间预算、首折训练盘口、风险厌恶和冲击参数 | 执行轨迹、预期成本与成本方差、参数来源及审计 | [run_optimal_execution.py](scripts/run_optimal_execution.py) |
 
-Five securities exist in the source. The ordinary Shenzhen main-board stock was selected to establish account-rule scope, not through model performance. Excluded securities are counted. Shared-channel sequence gaps can represent other securities rather than missing target messages.
+## 2. 实际数据是什么
 
-Reconstruction maintains order IDs, integer-cent price levels and remaining sizes. Transactions/cancellations reduce referenced orders; anomalies are audited, not filled with invented liquidity. Price-zero market orders are tracked without creating displayed limit depth. Own-best orders use the arrival-time best quote. The actual sample uses `TradeType=0` for trades and `1` for cancellations; the adapter checks that encoding despite inconsistent upstream prose. No upstream reconstruction code runs.
+### 2.1 公开逐笔样本
 
-Each endpoint consumes only received messages at or before it, in application sequence. Reception-clock repairs are audited (zero here). Continuous sessions are 09:30–11:30 and 13:00–14:57; auctions/crossed books are counted separately. Session identity preserves lunch boundaries. Zero missing references establishes internal consistency, not certified book accuracy.
+来源为公开仓库 Agnes252/LOB-Reconstruction，固定提交 12c60567d4a20aece2dd6e27f63e30339ec233e7 的 data_test 目录。版本、原下载地址和 SHA256 记录在 [public_sample_manifest.json](outputs/tables/public_sample_manifest.json)。
 
-Python library adapters were also implemented and probed. [AKShare](https://akshare.akfamily.xyz/data/stock/stock.html) current bid/ask requests failed in this environment and were recorded. [Easyquotation](https://github.com/shidenggui/easyquotation) read Sina five-level snapshots for four A shares over bounded HTTPS; volumes are already shares and are not multiplied by 100 again. Those quotes were stale during the [2026 National Day closure](https://www.sse.com.cn/disclosure/announcement/general/c/c_20260915_10832273.shtml) and were not substituted for historical data. See the [probe audit](outputs/tables/ashare_source_probe.json). Free current snapshots are not a certified historical L2 tape.
+| 数据 | 规模/主要字段 |
+|---|---|
+| orders.csv | 365,025 行；日期、证券、通道、序号、接收时间、订单类型、方向、价格、股数 |
+| trans.csv | 324,007 行；相同身份字段，买卖委托号、成交/撤单类型、成交价和股数 |
+| 预先指定研究范围 | 000400.SZ，2022-06-01，通道 2011；222,651 条消息 |
+| 重建输出 | 14,179 个一秒五档快照；价格为人民币元，数量为股 |
 
-The vendor-neutral schema is `timestamp`, `asset`, complete `bid_price_1..K`, `bid_size_1..K`, `ask_price_1..K`, `ask_size_1..K`, K≤5. Trade price/size/side and signed interval flow are optional. Storage is UTC; source China-local times are converted explicitly. Keys must be unique and chronological. Prices must be finite/positive, sizes finite/nonnegative and bids below asks. Validation fails by default; optional bounded deletion emits reasons, counts and fractions.
+原始文件还包含其他证券。研究先固定证券范围，再过滤出该证券，未使用其他证券的后续表现选择它。它仍只是单证券单日公开样本，缺少官方盘口快照复核。
 
-## Feature Engineering
+### 2.2 怎样重建，为什么这样排序
 
-Thirteen causal predictors cover L1/K imbalance, spread bps, microprice deviation bps, log depth, lagged return, trailing realized volatility, spread/depth/imbalance changes, rolling best-quote OFI, trade intensity and signed volume imbalance.
+[reconstruction.py](src/market_microstructure/data/reconstruction.py) 的顺序：
 
-Windows look backward and reset by asset/session. Warm-up NaNs are visible; imputation uses training medians only. Intensity is the fraction of intervals with trades, not an invented exact arrival rate. Signed flow comes from messages; a price-only fallback tick rule uses previous prices. Quote-only resampling removes trade-flow fields to avoid duplicating transactions. No future/centered fills, global scaling, label columns or synthetic truth fields enter the whitelist.
+1. 按 SecurityID 选证券，要求单证券、单日期、单通道，共享 ApplSeqNum 不重复。
+2. 委托和成交合并后按通道序号回放。ReceiveDateTime 从上海时间转为 UTC；如接收时间倒退，用截至该条的累计最大值作为可用时间，并记录修正。
+3. 委托以订单号保存，价位以整数“分”聚合，避免浮点价格键误差。
+4. 类型 2 为限价委托；类型 1 市价委托不编造挂单价格；类型 3 使用当时同侧最优价。实际成交/撤单消息才能减少对应订单量。
+5. 本供应商导出中 TradeType=0 为成交、1 为撤单。缺失订单号、超量扣减等计入审计，不从未来消息补造过去状态。
+6. 在一秒网格终点输出截至该时刻已收到的消息。消息恰在终点时先处理再输出；静默区间保留盘口，但区间成交统计重置。
+7. 只输出上海连续时段 09:30—11:30、13:00—14:57 内的端点；买卖任一侧不足五档或盘口交叉则跳过并计数，不补造深档或模拟成交清除交叉。
 
-Fixed logistic ablations compare imbalance only, imbalance/spread/depth and all features on identical folds; OOS scores do not select features.
+现有 [reconstruction_audit.json](outputs/tables/reconstruction_audit.json) 记录 41 个交叉快照被跳过。序号有间隙可能来自同通道其他证券，不能直接把间隙数说成目标证券丢包数。
 
-## Prediction Targets
+### 2.3 清洗后的盘口字段
 
-Regression predicts future **mid** return $10^4(m_{t+\Delta}/m_t-1)$ in bps. Classification is +1 above +0.5 bps, −1 below −0.5 bps and 0 inside the neutral band. Binary mode explicitly excludes neutral labels. Event/time horizons are configurable and mutually exclusive. Elapsed-time labels choose the first observation at or after the delay; unavailable tails remain NaN.
+每行含 timestamp、asset、session_id、bid/ask_price_1…5、bid/ask_size_1…5，及上一秒成交量、带方向量、成交次数、成交均价等。AM/PM 分会话，滚动特征和标签不跨午休。
 
-The primary horizon is **10 retained one-second observations**, approximately ten seconds, not ten raw exchange messages. Labels do not cross lunch/session boundaries.
+[data/validation.py](src/market_microstructure/data/validation.py) 检查全局时间有序、同证券时间唯一、层级连续、价格为正、数量非负、买价严格递减/卖价严格递增、买一低于卖一。默认 invalid_policy=raise；显式 drop 模式也须报告原因，且删除比例不得超过配置上限 1%。
 
-## Signal Models
+## 3. 盘口特征的具体公式
 
-Linear regression estimates returns. L2 logistic and Random Forest estimate three-class probabilities; directional score is $p_{up}-p_{down}$. Linear score is $\tanh(\hat y/2\text{ bps})$. Training-only median imputation/scaling, seeds and hyperparameters are configured; no neural-network dependency is required.
+令 b、a 为买一/卖一价，B、A 为对应数量。下列计算只用当前及过去快照。
 
-Importance uses training OLS/HAC coefficients per asset and validation forest permutation scores. Fold variation is reported. Correlated imbalance/spread/microprice variables can make coefficients and rankings unstable; neither establishes causality.
+### 3.1 中间价、价差、不平衡和微价格
 
-## Time-Series Validation
+$$
+m_t=(a_t+b_t)/2,\quad spread_t=a_t-b_t,\quad
+spread^{bp}_t=10^4\frac{a_t-b_t}{m_t}.
+$$
 
-Fourteen expanding folds use 2,500 initial clock observations, 500 validation, 750 test, a 750 step and ten-observation embargo. Label-end purging removes immature overlapping targets at each boundary. The [fold audit](outputs/tables/fold_audit.csv) records actual retained counts and latest label times. Rolling windows are supported.
+$$
+I_{1,t}=\frac{B_t-A_t}{B_t+A_t},\qquad
+micro_t=\frac{A_tb_t+B_ta_t}{B_t+A_t}.
+$$
 
-Each OOS key appears once/model. The final partial test window is excluded and the cutoff disclosed. No random split/K-fold is used. Saved final-fold models are inspection artifacts and must not backfill earlier OOS predictions.
+总深度为零时 I=0、micro=m。microprice_deviation_bps=10,000×(micro−m)/m。
 
-Labels remain dependent despite purging. HAC and contiguous timestamp-block bootstrap address some within-day dependence, not between-day uncertainty. OOS quantile bins are descriptive and never feed back into strategy thresholds.
+例如买一 9.99、卖一 10.01、买量 300、卖量 100，则中间价 10、价差 20 bp、I=0.5、微价格 10.005，比中间价高 5 bp。买量更大时微价格偏向卖价。
 
-## Execution Models
+默认五档距离衰减。买档权重 α_k=1/[1+(b_1−b_k)/spread]，卖档 β_k=1/[1+(a_k−a_1)/spread]：
 
-1. **Mid: UNREALISTIC UPPER BOUND.** Cost-free comparator, never executable performance; differing fill paths prevent a universal numerical bound across maker results.
-2. **Taker:** buy ask/sell bid, capacity limited to 10% of opposite L1 depth, with adverse slippage and temporary impact.
-3. **Maker: simplified fill model.** Fixed-price limits rest after latency; no placement-observation fill. Later opposing flow at an eligible price or quote-through permits probabilistic capacity-limited fills. Queue ahead is a static arrival-depth proxy, not exact exchange FIFO.
+$$
+I_{5,t}=\frac{\sum_k\alpha_kB_{k,t}-\sum_k\beta_kA_{k,t}}
+{\sum_k\alpha_kB_{k,t}+\sum_k\beta_kA_{k,t}}.
+$$
 
-Maker probability is a configured sigmoid of intensity/flow, signed imbalance and queue pressure, using a seeded local RNG. TTL/cancellation are explicit. A new signal cannot cancel trades already occurring in the preceding interval. Cancellation latency and within-second hypothetical own-order ordering remain simplified. Future markouts do not affect fills.
+普通 total_depth 为五档未加权总量，log_depth=ln(1+total_depth)。
 
-An ordinary Shenzhen cash-stock account starts empty: no naked shorts/negative cash, 100-share buy submissions, integer partial fills and T+1 settled-stock sales. Negative signals request flat inventory without bypassing settlement. Final-quote liquidation attempts leave blocked stock in the ledger. [Sample-period trading rules](https://docs.static.szse.cn/www/lawrules/rule/trade/W020210331716400647184.pdf).
+### 3.2 订单流与历史状态
 
-Generic shorting/rebates support engineering tests and are not primary A-share assumptions.
+最优报价 OFI 单步贡献为：
 
-## Transaction Costs
+$$
+e_t=\mathbf1(b_t\ge b_{t-1})B_t-\mathbf1(b_t\le b_{t-1})B_{t-1}
+-\mathbf1(a_t\le a_{t-1})A_t+\mathbf1(a_t\ge a_{t-1})A_{t-1}.
+$$
 
-The historical configuration assumes 3 bps broker commission, CNY 5/order minimum, 10 bps sell stamp tax and 0.1 bps bilateral transfer fee. Commission is a broker assumption; maker partials accrue against cumulative order notional rather than paying the minimum repeatedly. The separate live config uses 5 bps stamp tax after the [official 2023 reduction](https://fgk.chinatax.gov.cn/zcfgk/c102416/c5211343/content.html). [Broker implementation of the 2022 transfer-fee change](https://www.xcsc.com/main/a/20220429/1022871784.shtml).
+order_flow_imbalance 为过去 50 个快照 e 的和除以当前五档总深度。另有：
 
-Adverse slippage/share is $p(c_1+c_2q/D)/10^4$; temporary impact/share is $p c_I(q/D)^\alpha/10^4$, with $\alpha=1/2$. Buy/sell signs move execution adversely. Signed spread cost is $q(p_{quote}-m)$; maker capture can make it negative. Parameters are YAML-controlled.
+| 特征 | 定义 |
+|---|---|
+| return_1_bps | 10,000×(m_t/m_(t−1)−1) |
+| realized_vol_bps | 10,000×sqrt(mean(过去 50 个快照简单收益²))；RMS，不是去均值标准差 |
+| spread_change_bps | 相邻快照价差 bp 差 |
+| depth_change_pct | 总深度相对变化 |
+| imbalance_change | 相邻 I_1 差 |
+| trade_intensity | 过去 50 个快照内“发生过成交”的比例；不是每秒成交笔数 |
+| signed_volume_imbalance | 滚动带方向成交量之和/滚动总成交量，无成交时为零 |
 
-The replay charges **temporary impact only**, without changing future historical prices/depth. Permanent impact is in the separate AC model. Neither impact coefficient is calibrated from own-order response.
+默认滚动最少 10 个观测，预热缺失保留。只有显式特征白名单进入模型；标签、未来收益、重建审计量或合成真值不会自动成为数值预测列。
 
-## Event-Driven Backtest
+## 4. 标签、模型和样本外验证
 
-The loop marks prior inventory, processes past-interval resting fills, processes older decision arrivals, creates current targets and handles zero-latency arrivals. Orders, FIFO lots, IDs and RNG are run-local. Latency is asset-local, not pooled row count. Cash-stock targets are +1,000 shares above +0.20 and flat otherwise, with 100-share child submissions; capacity/odd-lot partials can prevent reaching target.
+### 4.1 标签
 
-$$\text{Net marked PnL}=\text{realized gross alpha}+\text{gross inventory MTM}
--\text{spread}-\text{fees}-\text{slippage}-\text{impact}.$$
+默认预测同证券、同会话之后十个可用快照的中间价收益：
 
-This reconciles against cash + marked positions − initial capital at every event. Open MTM is not added twice. Closed FIFO lots allocate entry/exit fees. Here no lots close, so hit rate/completed holding time are **unavailable**. Fill count is not round-trip count. Sharpe uses fixed one-second equity changes and is **unannualized**. INFO logs summarize; DEBUG files record orders, prices, costs, inventory and PnL.
+$$
+y_t^{bp}=10^4\frac{m_{t+10}-m_t}{m_t}.
+$$
 
-## Signal Decay
+若中间有被跳过快照，十个可用事件不保证恰好十秒。也支持 horizon_ms，以第一次不早于 t+Δ 的观测作为终点；事件和毫秒窗口只能选一个。
 
-OOS horizon IC uses 1/2/5/10/20/50/100 retained observations. Peak |IC| is at ten; the first sampled later horizon reaching half is 50. This threshold-crossing half-life is descriptive, not an exponential fit or a precise 50-second estimate.
+三分类阈值为 0.5 bp：收益大于阈值为 +1，小于负阈值为 −1，其余为 0。二分类时中性样本缺失，不被当成下跌；末尾不足未来观测时标签保持缺失。
 
-![Signal decay](outputs/figures/signal_decay_curve.png)
+### 4.2 模型和分数
 
-## Maker vs Taker
+| 模型 | 实际行为 |
+|---|---|
+| linear | OLS 预测未来收益 bp，再令 signal=tanh(预测值/2 bp) |
+| logistic | L2 Logistic 预测三类概率，signal=P(上涨)−P(下跌) |
+| forest | 60 棵分类树、最大深度 5、叶节点至少 40 样本，概率同样变成方向分数 |
 
-Maker limits may capture spread but face nonfill and unfavorable fills. Signed post-fill mid markout is $\operatorname{sign}(q)(m_{t+\Delta}-m_t)/m_t$ in bps; negative is adverse for either side. Spread capture, markout and portfolio PnL are separated. Ten simplified logistic-maker fills cannot validate fill calibration; inventory differences can explain ranking.
+每折管线先用训练集的中位数填补特征缺失，再用训练均值/标准差缩放；验证和测试使用冻结的变换。不会用测试数据估计填充值。Logistic 的 C=1 是正则强度的倒数。
 
-## Latency Analysis
+### 4.3 时间切分
 
-Saved OOS signals are replayed with 0/1/5/10 observation delays. This input supports coarse second-scale sensitivity, not submillisecond routing inference. Entry price, capacity and locked inventory can vary non-monotonically; no declining PnL curve is imposed.
+默认 expanding：最初 2,500 个唯一时间戳训练，之后 500 个验证、750 个测试，每次推进 750 个时间戳。训练/验证边界各留 10 事件 embargo，并要求 label_end 早于相应切分截止。所有同时间戳证券同属一个分区。
 
-## Regime Analysis
+当前模型参数预先固定；验证用于评价及重要性，不在测试样本上搜索阈值。测试预测保留无成熟标签的行，计算准确率、balanced accuracy、AUC、误差、IC 时再按合法标签评价。
 
-Initial training medians define low/high volatility, tight/wide spread and low/high liquidity. Tables compare IC, prediction metrics, incremental PnL, spread and maker fill rates. Each pair partitions events, but dimensions overlap and must not be summed. Maker fill rates follow arrival cohorts. Rolling IC/PnL, coefficients and importance expose within-day instability, not cross-day robustness.
+线性系数的统计量使用逐证券 HAC 回归；随机森林重要性在验证集置换。结果不是独立日期的重复实验，不能从单日事件数推导跨年度稳定性。
 
-## Optimal Execution
+## 5. 分数怎样变成订单
 
-The independent mandate liquidates **already-settled** 10,000 shares over 20 seconds/20 intervals. Sigma and half-spread use initial real training history. VWAP-style uses a historical clock-phase flow forecast, not future realized volume. Eta/gamma are uncalibrated sensitivity inputs.
+默认阈值 θ=0.20、最大目标库存 1,000 股、单次请求最多 100 股：
 
-For $x_0=X,x_N=0$, $n_k=x_{k-1}-x_k$, $\tau=T/N$, execution precedes interval innovation/permanent impact:
+$$
+Q_t^*=\begin{cases}1000,&signal>\theta\\-1000,&signal<-\theta\\0,&其他\end{cases},\qquad
+q_t=\operatorname{clip}(Q_t^*-Q_t,-100,100).
+$$
 
-$$\tilde S_k=S_{k-1}-\epsilon-\eta n_k/\tau,\quad
-S_k=S_{k-1}+\sigma\sqrt\tau\xi_k-\gamma n_k.$$
+这是通用策略层的目标；A 股现金模式随后限制不借券、不透支、买单 100 股整手、卖出仅限较早交易日买入的可卖库存。因此负目标不意味着本样本会真的卖空。
 
-$$E[C]=\epsilon X+\gamma X^2/2+(\eta/\tau-\gamma/2)\sum n_k^2,\quad
-\operatorname{Var}(C)=\sigma^2\tau\sum x_k^2.$$
+事件循环先按新中间价估值原库存，再处理此前到达的订单，然后由当前分数生成新订单。默认一事件延迟，订单到达时重新根据目标和持仓计算数量，避免过时订单突破库存上限。零延迟的执行分支也有明确顺序。
 
-A tridiagonal solver minimizes $E[C]+\lambda\operatorname{Var}(C)$ with $\eta/\tau>\gamma/2$. Zero risk aversion gives TWAP; greater aversion front-loads, lowering variance at increased expected cost. AC, TWAP, VWAP-style and front/back schedules form **160 parameter cases**. Conservation, gradient optimality and independent price-path moments are tested.
+买单提交按整手约束，但成交容量可使一笔部分成交为整数股，不要求每笔 fill 都是 100 股。收盘清算也受 T+1、容量和现金规则限制，不强制把不可卖库存“变现”。
 
-Continuous schedules and conserving 100-share largest-remainder rounds have separate costs. Rounding is not an integer optimizer; no calibrated observed execution-quality claim is made. [Original AC paper](https://doi.org/10.21314/JOR.2001.041).
+## 6. 主动成交、被动成交与成本
 
-![Cost-risk frontier](outputs/figures/execution_cost_risk_frontier.png)
+### 6.1 Taker
 
-## Robustness Tests
+买入使用到达时卖一，卖出使用买一。最大实际量为对手一档深度的 10%：
 
-Fourteen predeclared cases retain baseline; latency 0/1/5/10; spread 1/1.5/2; commission 1/2; depth 1/0.5; signal noise; and 2× path volatility. Fixed OOS signals are changed only in the explicit noise case; no stressed test-label refit occurs. Duplicate 1× cases confirm baseline consistency.
+$$
+|q^{fill}|=\min(|q^{request}|,0.1D^{opposite}).
+$$
 
-These are conditional execution sensitivities. Scaling a realized path also scales its direction; increased PnL under that shock is not new-regime robustness. Mathematical spread stresses can leave the tick grid. T+1 can make signal perturbations inactive once stock is locked.
+滑点与临时冲击每股价格量为：
 
-## Results
+$$
+slip=P\frac{c_0+c_d|q|/D}{10^4},\qquad
+impact=P\frac{c_I}{10^4}(|q|/D)^{1/2}.
+$$
 
-Fourteen folds produce 31,500 OOS rows and 84 validation/test evaluations. Full logistic IC is 0.303 versus imbalance-only 0.159; macro OvR AUC is 0.700. These are overlapping-label, within-day results.
+配置 c_0=0.10 bp、c_d=1 bp、c_I=1 bp。买价加 slip+impact，卖价减去它们；外部行情不因本策略成交而永久改变，故这里只是外生回放上的临时冲击情景。
 
-| Model | Three-class accuracy | OOS IC | Taker net marked PnL (CNY) | Remaining shares |
-| --- | ---: | ---: | ---: | ---: |
-| Linear | unavailable: regression | 0.255 | 842.28 | 990 |
-| Logistic | 52.66% | 0.303 | 803.41 | 940 |
-| Random Forest | 51.94% | 0.260 | 889.63 | 950 |
-| Constant long | unavailable: no prediction | unavailable | 857.29 | 1,000 |
+### 6.2 Maker
 
-The best IC does not give the best taker PnL. Logistic gross marked alpha is CNY 861.00, minus spread 6.90, fees 50.19, slippage 0.24 and impact 0.27. Net 803.41 is **held-stock appreciation after costs**, not realized intraday profit; zero lots close. Three-class accuracy is not a trade win rate.
+被动单固定在到达时限价，必须等后续事件，且出现符合价格条件的对向成交或报价穿越才可尝试成交。概率为：
 
-Capacity/lot constraints leave 940 logistic shares versus 1,000 benchmark shares and different invested notionals. Raw PnL differences are not exposure-normalized excess returns and cannot independently establish alpha or signal underperformance.
+$$
+p_{fill}=\operatorname{sigmoid}\left[
+\beta_0+\beta_I\{intensity+\ln(1+flow/50)\}
+-\beta_B\,side\,I_1-\beta_Q\ln(1+queue/1000)
+\right].
+$$
 
-![All OOS marked paths and passive benchmark](outputs/figures/cumulative_net_pnl.png)
+默认 β_0=−1、β_I=1、β_B=1.5、β_Q=1。队列位置只是近似；这些系数未由自身真实订单拟合，是敏感性参数。不会用成交后的未来 markout 决定当时能否成交。
 
-All model/mode comparisons and predeclared scenarios remain in [the report](outputs/research_report.html). Required tables: `signal_summary.csv`, `model_summary.csv`, `execution_summary.csv`, `pnl_decomposition.csv`, `robustness_summary.csv`, `optimal_execution_summary.csv`. Extra aggregates/ablations, source/fold audits and input/version hashes enable review.
+订单有十事件有效期，可在信号变化时撤销。相同时间不能“挂单后立即成交”。单纯 mid 模式则是无费用中间价成交的理论上界，产物明确标注。
 
-## Limitations
+### 6.3 佣金和税费
 
-One reconstructed stock-day cannot establish a durable edge or cross-stock stability. Official book reconciliation is absent. Reception delay, invalid states and one-second aggregation limit finer inferences. No initial settled stock or next-day tape exists to realize the residual position.
+真实样本配置的 maker/taker 佣金均为 3 bp、最低每订单 5 元、卖出附加 10 bp、过户附加 0.1 bp。这是 2022-06-01 样本的配置假设，其他日期和账户应另行配置。
 
-Queue/fill probabilities, cancellation timing, slippage and impact are uncalibrated. Auctions, corporate actions, daily price bands, suspensions, ST-specific rules, calendars and broker routing are not implemented as an exchange emulator. Valid historical quotes constrain this experiment but do not replace these mechanisms for future data. No broker is connected and no live order was placed.
+部分成交按同一 order_id 累计成交额计算最低佣金，本次只收累计应收额减已收额：
 
-## Repository Structure
+$$
+commission_{cum}=\max(5,0.0003\,notional_{cum}),\quad
+fee_{increment}=commission_{cum}-commission_{paid}+other\_fees.
+$$
 
-```text
-configs/                  research/account assumptions and pinned source
-data/raw,interim,processed real messages, reconstruction, features and OOS rows
-src/market_microstructure/
-  data/                   adapters, replay, schema, sampling, test generator
-  features/ labels/       causal predictors and separate future targets
-  models/                 estimators, purged splits, metrics and ablations
-  execution/ costs/       latency, fills, A-share rules, fees and impact
-  backtest/ strategies/   event engine, FIFO cash ledger and targets
-  diagnostics/            decay, regimes, markouts, stresses
-  optimal_execution/      AC, schedules, rounding and experiment grid
-  reporting/ utils/       plots, report, paths, config and logging
-scripts/ tests/ notebooks/ small CLI entry points, invariants, four notebooks
-outputs/                 figures, tables, ledgers, logs and scientific reports
-```
+A 股现金模式不使用 maker 返佣假设。
 
-Related formulas share cohesive tested modules rather than one thin file per formula. Stateful replay/accounting uses explicit iteration; features/labels are vectorized and AC uses a banded solve. Numba is available without unjustified acceleration of this sample.
+## 7. 损益和库存怎样核对
 
-## Reproduction
+成交股数 q 带买正卖负符号：
 
-**Windows CMD**, from the project directory. The local workspace already includes cached real source data; the core workflow needs no data account/fresh fetch.
+$$
+Cash_{new}=Cash_{old}-qP^{fill}-fee,\quad
+Q_{new}=Q_{old}+q,\quad
+Equity=Cash+\sum_iQ_im_i.
+$$
 
-```cmd
-cd /d C:\Users\19388\Desktop\项目\market_microstructure_execution
-uv sync
-uv run pytest
-uv run python scripts\prepare_data.py
-uv run python scripts\build_features.py
-uv run python scripts\train_signal.py
-uv run python scripts\run_backtest.py
-uv run python scripts\generate_report.py
-uv run python scripts\verify_artifacts.py
-uv run python scripts\verify_notebooks.py
-uv run python scripts\verify_artifacts.py --require-notebooks
-```
+完整损益桥为：
 
-`uv.lock` fixes versions and `.uv-cache` stays local. YAML paths resolve against the project. `generate_report.py` runs AC and fixed ablations too. AC alone:
+$$
+NetPnL=RealizedGrossAlpha+InventoryMTM-SpreadCost-Fees-Slippage-Impact.
+$$
 
-```cmd
-uv run python scripts\run_optimal_execution.py
-```
+库存由 FIFO 批次保存，已平仓和未平仓估值分别报告；InventoryMTM 已包含在总损益中，不能再加一次。
 
-A fresh checkout without raw cache first fetches the fixed source and reconstructs:
+本地 [execution_summary.csv](outputs/tables/execution_summary.csv) 中，logistic/taker 净损益约 803.41 元，期末仍有 940 股、已平仓批次为零；同规则 always_long/taker 净损益约 857.29 元。空账户只有一个交易日，T+1 下当日买入不能卖出，表现主要含持仓估值，不足以证明完成了短周期往返套利。
 
-```cmd
-uv run python scripts\probe_ashare_sources.py --historical-sample
-uv run python scripts\reconstruct_public_sample.py
-```
+单日样本不输出有跨日含义的年化 Sharpe。maker 较高的模拟收益也需要与未校准成交概率、同父订单完成率和剩余库存一起读。
 
-Download needs network but no login/token. SHA-256 must match; mismatched existing files are not overwritten and failures never substitute synthetic prices. Workers have hard timeouts. `--bypass-proxy` is an explicit optional local-connection setting.
+## 8. 最优执行如何计算
 
-Recreate/reexecute notebook sources:
+该部分研究一个已持有且可卖的假设父订单，不是前述空账户信号回放。设总卖量 X=10,000 股，20 个间隔，T=20 秒，τ=T/N，剩余库存 x_0=X、x_N=0、每段卖量 n_k=x_(k−1)−x_k。
 
-```cmd
-uv run python scripts\create_notebooks.py
-uv run python scripts\verify_notebooks.py
-```
+离散价格与执行时序假设为：
 
-Synthetic fixtures test known-beta recovery, causality and accounting. Optional `configs/synthetic_validation.yaml` routes research outputs into `outputs/engineering_validation/latest/`, with separate inputs/features/predictions. Earlier smoke outputs are archived. The empirical report rejects a synthetic source.
+$$
+\widetilde S_k=S_{k-1}-h-\eta n_k/\tau,\qquad
+S_k=S_{k-1}+\sigma\sqrt{\tau}z_k-\gamma n_k.
+$$
 
-## Future Work
+h 是半价差，σ 单位为元/√秒，η 为元·秒/股，γ 为元/股。计划的执行损失均值与方差：
 
-Obtain licensed multi-day/multi-stock L2 and official reference snapshots; calibrate fills with own-order data; run an untouched later holdout. Add settled inventory/multi-day liquidation to separate timing from directional exposure. Extend exchange rules, cancellation latency, impact misspecification and integer optimization.
+$$
+E[C]=hX+\frac{\eta}{\tau}\sum_kn_k^2+
+\frac{\gamma}{2}\left(X^2-\sum_kn_k^2\right),\qquad
+Var(C)=\sigma^2\tau\sum_{k=1}^{N}x_k^2.
+$$
 
-See [interview guide](README.md) and [assumptions/references](README.md).
+最小化 E[C]+λVar(C)。令 a=η/τ−γ/2>0、b=λσ²τ，内部库存满足：
 
+$$
+-a x_{k-1}+(2a+b)x_k-a x_{k+1}=0.
+$$
 
-## 研究证据与适用边界
+[almgren_chriss.py](src/market_microstructure/optimal_execution/almgren_chriss.py) 用三对角求解；λ=0 或 σ=0 时为线性库存轨迹，即 TWAP。a≤0 直接拒绝，不裁剪成表面可行计划。
 
-本次公共历史日线数据工程仅服务三个中低频项目；本项目执行代码和真实逐笔产物保留。订单簿研究须明确同一父订单、截止时间、已结算库存和风险预算；queue/fill/冲击模型依赖实际事件证据。单股票日不能推断跨市场盈利。引用、事件账与验证证据保留在既有 `outputs` 科学报告中，统一项目入口见[总 README](../README.md)。
+σ 和半价差仅从第一折测试前的真实训练行情估计，排除午休/隔夜跳跃；VWAP_style 用历史时钟相位平均量预测，不用未来实际成交量。η=0.00002、γ=0.000001 为配置情景参数，并非真实订单冲击估计。
+
+比较 TWAP、VWAP_style、前置、后置和最优轨迹，均用同父订单和时间预算。用最大余数法将子单取整为 100 股并保持总量；这不是整数最优解。解析成本没有盘口容量、券商最低佣金或真实成交承诺，应与事件执行实验分开解释。
+
+## 9. 运行顺序和产物
+
+**首次准备单日逐笔数据。** 已有 `data/raw/szse_public/orders.csv`、`trans.csv` 和 `outputs/tables/public_sample_manifest.json` 可直接重建。首次获取时运行下列命令，脚本先探测行情来源，再获取固定提交中的两个 CSV 并校验哈希。
+
+~~~powershell
+..\.venv\Scripts\python.exe scripts\probe_ashare_sources.py --historical-sample
+~~~
+
+在本目录沿用上方环境，按顺序运行单日研究。运行会重新生成对应模型、回测表和报告；公开样本核验还需要保留原始文件及其清单。
+
+~~~powershell
+uv --directory .. sync --locked --dev
+..\.venv\Scripts\python.exe scripts\reconstruct_public_sample.py
+..\.venv\Scripts\python.exe scripts\prepare_data.py
+..\.venv\Scripts\python.exe scripts\build_features.py
+..\.venv\Scripts\python.exe scripts\train_signal.py
+..\.venv\Scripts\python.exe scripts\run_backtest.py
+..\.venv\Scripts\python.exe scripts\run_optimal_execution.py
+..\.venv\Scripts\python.exe scripts\generate_report.py
+..\.venv\Scripts\python.exe scripts\verify_artifacts.py
+~~~
+
+已有重建盘口可从 prepare_data 开始。最优执行读取 train_signal 写出的首折时间审计。核验检查原始哈希、预测时序、成交账本恒等式和报告引用的产物。若需核验 notebook 执行结果，先运行 scripts/verify_notebooks.py，再用 scripts/verify_artifacts.py --require-notebooks。
+
+| 产物 | 含义 |
+|---|---|
+| [reconstruction_audit.json](outputs/tables/reconstruction_audit.json)、data_audit.json | 原消息、异常、快照与删除审计 |
+| [model_oos_summary.csv](outputs/tables/model_oos_summary.csv)、fold_audit.csv | 样本外预测效果和合法时间边界 |
+| outputs/tables/signal_decay.csv、signal_half_life.csv | 多预测期限的分数衰减 |
+| outputs/tables/execution_summary.csv、pnl_decomposition.csv | 成交、成本、库存和损益核对 |
+| outputs/tables/robustness_summary.csv | 延迟、费用、深度、价差等情景 |
+| outputs/tables/optimal_execution_summary.csv、optimal_execution_trajectories.csv | 解析成本和计划轨迹 |
+| outputs/tables/optimal_execution_audit.json、verification_summary.json | 训练期参数来源与产物核验 |
+
+[synthetic_validation.yaml](configs/synthetic_validation.yaml) 用于合成场景工程检查，使用自己的输出目录。公开逐笔样本用于单日研究回放。

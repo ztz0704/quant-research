@@ -1,0 +1,13 @@
+{
+  "units": "dimensionless historical ranking score",
+  "horizon_sessions": 5,
+  "selected": [
+    "x_reversal_20",
+    "x_volume_shock_20"
+  ],
+  "selection_available_after": "2019-12-31T18:00:00+08:00",
+  "score_file": "frozen_signal.parquet",
+  "rows": 161391,
+  "expected_return_calibration": "not fitted; cannot directly drive the cash portfolio engine",
+  "data_grade": "EXPLORATORY_ONLY; availability timestamps not certified"
+}

@@ -99,20 +99,20 @@ def main() -> None:
     root = args.workspace.resolve()
     definitions = [
         ("Robust_Alpha_Discovery", "configs/akshare_smoke.yaml", "date", "path",
-         "reports/generated/akshare_smoke/validation_report.md", {
+         "reports/generated/akshare_smoke/tables/ic_summary.csv", {
              "ic": "reports/generated/akshare_smoke/tables/ic_summary.csv",
              "multiple_testing": "reports/generated/akshare_smoke/tables/multiple_testing.csv",
              "walk_forward": "reports/generated/akshare_smoke/tables/walk_forward_portfolio_performance.csv",
          }),
         ("risk_aware_portfolio", "configs/ashare.yaml", "date", "input_path",
-         "outputs/ashare/research_report.md", {"performance": "outputs/ashare/tables/performance_summary.csv"}),
+         "outputs/ashare/tables/performance_summary.csv", {"performance": "outputs/ashare/tables/performance_summary.csv"}),
         ("market_microstructure_execution", "configs/base.yaml", "timestamp", "input_path",
-         "outputs/research_report.md", {
+         "outputs/tables/execution_summary.csv", {
              "execution": "outputs/tables/execution_summary.csv",
              "signal": "outputs/tables/signal_summary.csv",
          }),
         ("nonstationary_financial_ml", "configs/base.yaml", "date", "input_path",
-         "outputs/research_report.md", {
+         "outputs/tables/model_performance.csv", {
              "model_performance": "outputs/tables/model_performance.csv",
              "portfolio_summary": "outputs/tables/portfolio_summary.csv",
          }),
@@ -136,11 +136,10 @@ def main() -> None:
     }
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "readiness.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-    (args.output / "readiness.md").write_text(render_report(audit), encoding="utf-8")
     for project in projects:
         panel = project.get("panel", {})
         print(f"{project['project']}: rows={panel.get('rows')}, assets={panel.get('assets')}, report={project['report_exists']}")
-    print(f"Inventory: {args.output / 'readiness.md'}")
+    print(f"Inventory: {args.output / 'readiness.json'}")
 
 
 if __name__ == "__main__":

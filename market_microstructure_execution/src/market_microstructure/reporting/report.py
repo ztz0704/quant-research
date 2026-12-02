@@ -31,7 +31,7 @@ def reproducibility_audit(config: dict, features: pd.DataFrame, predictions: pd.
                           figures: list[str]) -> dict:
     """Hash actual inputs, lock/config and retained OOS artifacts; no fabricated provenance."""
     names = [config["data"]["input_path"], config["data"]["features_path"],
-             "data/processed/predictions.parquet", "uv.lock"]
+             "data/processed/predictions.parquet", "../uv.lock"]
     digests = {}
     for name in names:
         with project_path(name).open("rb") as stream:

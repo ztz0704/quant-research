@@ -2,7 +2,7 @@
 
 No search-path injection: bind one resolved package root, reject an already
 loaded different checkout, and hash every module in the run manifest.
-Risk executes in its own existing environment via Parquet/JSON v3, not imports.
+Risk receives the Parquet/JSON v3 bundle in a separate process.
 """
 
 from __future__ import annotations
@@ -41,10 +41,10 @@ def bind_alpha() -> dict:
 
 
 def implementation_hashes() -> dict:
-    files = []
+    files = [PROJECTS / "pyproject.toml", PROJECTS / "uv.lock"]
     for name in ("Robust_Alpha_Discovery", "nonstationary_financial_ml", "risk_aware_portfolio"):
         project = PROJECTS / name
         files.extend((project / "src").rglob("*.py"))
         files.extend((project / "scripts").rglob("*.py"))
-        files.extend([project / "pyproject.toml", project / "uv.lock"])
+        files.append(project / "pyproject.toml")
     return {str(p.relative_to(PROJECTS)): file_sha(p) for p in sorted(files)}

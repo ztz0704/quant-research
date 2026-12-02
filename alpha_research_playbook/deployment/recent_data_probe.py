@@ -1,6 +1,6 @@
 """Fetch recent REAL unadjusted bars with AKShare; audit instead of inventing data.
 
-Run using Robust_Alpha_Discovery's environment. Worker processes bound vendor calls
+Run using the shared workspace environment. Worker processes bound vendor calls
 that may contain internal requests without a timeout. This is a source probe, not
 a certified market calendar, a PIT universe, or a current signal generator.
 """

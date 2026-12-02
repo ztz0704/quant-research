@@ -1,0 +1,13 @@
+factor,policy,mean_net_active,n_periods,valid_period_coverage,positive_validation_years,accepted,incremental_baseline,mean_paired_net_increment,positive_paired_validation_years,incremental_validation_pass
+reversal_5,top_20,0.001575823515708578,87,0.8969072164948454,1,False,,,,
+reversal_with_pressure,exclude_bottom_20,0.0009502645838745299,87,0.8969072164948454,1,False,reversal_5,2.2692588436464708e-05,1.0,False
+reversal_5,exclude_bottom_20,0.0009275719954380653,87,0.8969072164948454,1,False,,,,
+pressure_reversal_5,exclude_bottom_20,0.0009038413825247045,87,0.8969072164948454,1,False,reversal_5,-2.3730612913360773e-05,1.0,False
+low_vol_20,exclude_bottom_20,0.0004555734629383514,87,0.8969072164948454,2,True,,,,
+reversal_5,bounded_tilt,0.00035464879022024893,87,0.8969072164948454,1,False,,,,
+low_vol_20,bounded_tilt,6.824891092891594e-05,87,0.8969072164948454,1,False,,,,
+low_vol_with_momentum_120_20,exclude_bottom_20,-0.00018783224477866302,87,0.8969072164948454,1,False,low_vol_20,-0.0006434057077170144,1.0,False
+momentum_120_20,exclude_bottom_20,-0.00036941051756645625,87,0.8969072164948454,1,False,low_vol_20,-0.0008249839805048077,1.0,False
+momentum_60_5,exclude_bottom_20,-0.00045366385987588576,87,0.8969072164948454,0,False,low_vol_20,-0.0009092373228142372,0.0,False
+low_vol_with_momentum_60_5,exclude_bottom_20,-0.0006927152986549184,87,0.8969072164948454,0,False,low_vol_20,-0.0011482887615932697,0.0,False
+low_vol_20,top_20,-0.0017322636938956544,87,0.8969072164948454,0,False,,,,

@@ -3,6 +3,7 @@
 import argparse
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -44,7 +45,7 @@ statement = (
 )
 completed = subprocess.run(
     [
-        str(risk_root / ".venv/Scripts/python.exe"),
+        sys.executable,
         "-c",
         statement,
         str(event_path),

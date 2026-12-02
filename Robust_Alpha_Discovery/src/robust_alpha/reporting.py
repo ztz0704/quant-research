@@ -213,7 +213,7 @@ def write_manifest(
 
     repository_root = config_path.parent.parent
     protocol_path = repository_root / "configs/protocols/factor_mining_v1.txt"
-    lock_path = repository_root / "uv.lock"
+    lock_path = repository_root.parent / "uv.lock"
     payload: dict[str, Any] = {
         "schema_version": 1,
         "run_utc": datetime.now(UTC).isoformat(),

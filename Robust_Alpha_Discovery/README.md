@@ -1,549 +1,258 @@
-# Robust Alpha Discovery
+# 因子发现
 
-2026-10-12 新增 V2 动态数据契约与条件反转研究切片。共享实现位于
-`data/research_contract.py` 与 `evaluation/conditional_reversal.py`；运行入口在相邻 ML 项目。
-见[代码审计](../README.md)、[冻结工程协议](configs/protocols/research_v2.txt)
-及[数据接入/CMD 验收](../README.md)。正式 PIT 数据升级仍被阻止，
-旧研究入口和历史报告保留。
+本项目以交易日历、固定股票池和日线量价为输入，生成截面分数，检验未来收益排序并比较扣费后的配置规则。主入口为 [run_real_research.py](scripts/run_real_research.py)，默认使用 [real_research_incremental.yaml](configs/real_research_incremental.yaml)。[核心实现](src/robust_alpha/practical_research.py)
 
-**直接挖真实 A 股因子的入口已增加**：运行 `run_factor_mining.cmd`，在
-`configs/mine_real.yaml` 声明候选与自定义公式，即可计算真实因子、按训练/验证筛选、
-冻结候选、评价未来日期并按指定日期导出分数。完整步骤见
-[直接挖因子操作说明](README.md)。当前 23 个候选全部未通过筛选，
-不会强行生成交易信号；软件可运行与确认盈利 Alpha 分开验收。
+## 1. 输入与输出
 
-一个用于研究横截面股票 Alpha 在数据窥探、样本外衰减、交易成本、多重检验和市场
-非平稳性下是否仍然成立的可复现研究框架。
+### 先复算低波动因子
 
-> **当前定位：合格且偏强的量化研究工程作品集，不是已经验证盈利的 A 股策略。**
-> 合成数据用于验证研究机制；AKShare 公开数据用于验证真实数据链路；两者都不能作为
-> 可交易 Alpha 的证据。正式结论仍需要 point-in-time 股票池、交易状态和公司行动数据。
+这个项目有两个可以分别复核的问题。首先，每天把股票按过去 20 日波动率从低到高排序，这个排序与未来五日收益的排序有多接近？其次，按这个分数建仓、调仓和扣费，相比同股票池等权组合多赚了多少？前者读 RankIC，后者读每个持有期的净主动收益。
 
-## 1. 项目要回答什么问题
+从仓库根目录进入 `Robust_Alpha_Discovery`，后续命令都在该目录执行。从这里同步一次仓库根环境，因子主实验和流动性检验均使用同一解释器。已有根环境时可直接检查输入。
 
-当研究者同时测试很多看似合理的价量信号时，最好的样本内结果有多少只是偶然？经过以下
-约束后，还有多少结果能够保留？
+~~~powershell
+Set-Location .\Robust_Alpha_Discovery
+uv --directory .. sync --locked --dev
+~~~
 
-- 严格的 `close(t) → open(t+1) → open(t+2)` 时间对齐；
-- 只用训练期信息的年度 Walk-forward 选择；
-- 开发集、验证集和最终留出期的独立执行窗口；
-- 0/10/20/30 bps 的成本压力测试；
-- Bonferroni、Benjamini-Hochberg FDR 和联合 Block-bootstrap maxT；
-- 波动、趋势和横截面离散度状态下的稳定性检查；
-- 完整的数据、配置、协议、依赖和输出哈希记录。
+已有主实验的特征表和每日 IC 时，可以只复算流动性检验。在 `reports/independent_daily_incremental/` 缺少下面任一文件时，先按[完整运行步骤](#7-如何运行)生成主实验产物。
 
-项目的核心价值不是展示一条漂亮净值，而是展示如何减少“自己骗自己”的概率。
+~~~powershell
+Test-Path .\reports\independent_daily_incremental\features.parquet
+Test-Path .\reports\independent_daily_incremental\daily_ic.csv
+..\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, '../alpha_research_playbook/deployment'); from evaluate_daily_evidence import factor_universe; factor_universe()"
+Import-Csv .\reports\liquidity_universe_check\summary.csv | Format-Table
+Import-Csv .\reports\liquidity_universe_check\quarters.csv | Format-Table
+~~~
 
-## 2. 它是什么，不是什么
+`eligible` 是全体合格股。`liquid_100` 先按当时可见的 20 日平均成交额降序取前 100 股，再匹配未来标签，至少有 50 只有效股票才计算当天 RankIC。脚本同时逐日核对全池结果与原实验归档。记录覆盖 2023 年 236 个交易日，全池均值为 **0.0817**，流动性前 100 股为 **0.0742**，后者的 95% 日期块区间为 **[0.0245, 0.1218]**。四个季度的流动性子池均值依次为 0.0617、0.0304、0.1121、0.0905。[逐日明细](reports/liquidity_universe_check/daily.csv) · [季度结果](reports/liquidity_universe_check/quarters.csv) · [区间与差值](reports/liquidity_universe_check/summary.csv)
 
-| 能力 | 状态 |
-|---|---|
-| 可复现的合成数据端到端研究流程 | 已完成 |
-| 免费公开 A 股数据接入 smoke | 已完成 |
-| Schema、样本日期网格和时序校验 | 已完成 |
-| Development/validation/holdout 阶段隔离 | 已完成 |
-| Walk-forward 选因及下一年 OOS 复合组合 | 已完成 |
-| IC、HAC、组合、成本、多重检验和状态分析 | 已完成 |
-| 来源感知的图表、报告和哈希 manifest | 已完成 |
-| Point-in-time A 股股票池与历史交易状态 | 未完成 |
-| 行业/市值/Beta 中性和基准超额归因 | 未完成 |
-| 涨跌停、印花税、冲击、容量和借券模型 | 未完成 |
-| 可用于声称 Alpha 的确认性真实数据结果 | **没有** |
-| 实盘订单或交易系统 | 不属于当前范围 |
+要判断能否转化为收益，打开 `policy_summary.csv`，找到 `validation_selected=True` 的一行，读取 `net_active_bps_per_period`。原配置剔除最低分 20%，47 个完整五日期间平均净主动收益 **+6.11 bp**，区间跨零。追加的股票池比较沿用同一批测试日，使用十日循环块重采样 5,000 次，其置信区间口径与原实验各自对应。[组合结果](reports/independent_daily_incremental/policy_summary.csv)
 
-## 3. 当前证据等级
+### 主实验的数据流
 
-| 运行 | 数据 | 用途 | 能否支持 Alpha 结论 |
-|---|---|---|---|
-| Fast smoke | 20 个合成资产、320 日、5 个信号 | CI/单元测试和代码路径验证 | 否 |
-| Full synthetic demo | 60 个合成资产、900 日、20 个信号 | 完整研究机制验证 | 否 |
-| AKShare smoke | 固定 40 股、2018–2020 | 真实数据下载、清洗和计算链路验证 | 否 |
-| V1 development | 需要正式 PIT 数据 | 规则开发与冻结 | 尚未运行 |
-| V1 validation | 需要冻结规则和正式数据 | 独立验证 | 尚未运行 |
-| Final holdout | 配置模板为 2024–2025 | 一次性最终检验 | 未解锁 |
-
-## 4. 研究流程
-
-```mermaid
-flowchart LR
-    A[OHLCV + PIT membership/tradability] --> B[Schema and calendar validation]
-    B --> C[Signal-date eligibility]
-    C --> D[Features known after close t]
-    D --> E[Date-local cross-sectional transform]
-    C --> F[Label: open t+1 to open t+2]
-    F --> G[Boundary purge]
-    E --> H[Daily IC and factor returns]
-    G --> H
-    H --> I[Train-only walk-forward selection]
-    I --> J[Next-year composite OOS portfolio]
-    H --> K[Bonferroni / BH / maxT]
-    H --> L[Regime diagnostics]
-    E --> M[Single-signal diagnostic portfolios]
-    G --> M
-    J --> N[Turnover and cost stress]
-    M --> N
-    K --> O[Tables / figures / report]
-    L --> O
-    N --> O
-    O --> P[Hash-addressed run manifest]
-```
-
-## 5. 最重要的时间约束
-
-对股票 `i` 和信号日 `t`，特征必须满足：
-
-$$
-s_{i,t}=f(\mathcal I_{\leq t})
-$$
-
-也就是说，信号只能使用不晚于 `t` 日收盘的信息。标签定义为：
-
-$$
-y_{i,t}=\log\left(\frac{O_{i,t+2}}{O_{i,t+1}}\right)
-$$
-
-执行序列：
-
-```text
-close(t)   : 形成信号和目标权重
-open(t+1)  : 假设建仓
-open(t+2)  : 假设退出
-```
-
-关键防护：
-
-- `t` 日选股只使用当日 `eligible` 和信号，不使用未来的 `target_valid`；
-- `entry_date`、`exit_date`、入场和出场交易状态被显式保存；
-- 修改未来输入不能改变过去特征，已有回归测试；
-- 跨 development/validation/holdout 边界的标签会被 purge；
-- Walk-forward 训练年末跨到下一年的标签也会被 purge；
-- 每只股票在自身面板生命周期内必须拥有完整市场日期行，不能把复牌日误当作 `t+1`。
-
-当前执行层仍是研究级简化：选中股票若未来收益不可评估，该组合日期会被标记缺失，并在绩效
-表中报告 `n_missing_periods`、`return_coverage` 和 `missing_return_rate`，不会静默伪造成零收益。
-
-## 6. 数据契约
-
-真实数据至少需要以下字段：
-
-| 字段 | 含义 |
-|---|---|
-| `date` | 市场交易日期 |
-| `asset` | 稳定证券代码，不能使用会变化的显示名称 |
-| `open/high/low/close` | 语义和复权约定明确的价格 |
-| `volume` | 成交数量，单位必须记录 |
-| `amount` | 成交金额，币种和单位必须记录 |
-| `universe_member` | 当时已知的股票池成员状态 |
-| `tradable` | 按冻结规则确定的当日可交易状态 |
-
-Schema 会检查：
-
-- `(date, asset)` 唯一；
-- `universe_member=true` 的行价格完整、为正且满足 OHLC 不变量；
-- `universe_member=true` 的行成交量和成交额完整且非负；
-- 布尔字段只能是布尔值或严格的 `0/1/true/false`；
-- `tradable=true` 必须同时满足 `universe_member=true`；
-- 每只资产的面板日期不能在中间断裂；
-- 非成员占位行可保留缺失行情，但不会进入特征、选股或收益计算。
-
-正式研究还应提供：原始成交价、调整后研究价、复权因子、上市/退市日期、历史 ST、停牌、
-涨跌停、行业、流通市值、数据供应商时间戳和官方市场日历。
-
-授权数据必须留在被 Git 忽略的 `data/raw/`。不要提交 Wind、CSMAR、聚宽或其他受许可限制
-的数据文件。
-
-## 7. 信号库
-
-令日对数收益为：
-
-$$
-r_{i,t}=\log C_{i,t}-\log C_{i,t-1}
-$$
-
-| 因子族 | 公式或含义 | 已实现名称 |
+| 阶段 | 输入 | 输出 |
 |---|---|---|
-| Momentum | $\log C_t-\log C_{t-h}$ | `mom_5/20/60/120` |
-| Skip momentum | $\log C_{t-s}-\log C_{t-h}$ | `mom_20_skip5` |
-| Reversal | Momentum 的负值 | `rev_1/3/5` |
-| Negative volatility | $-Std(r,w)$ | `neg_vol_10/20/60` |
-| Negative range | $-Mean((H-L)/C,w)$ | `neg_range_10/20` |
-| Negative Amihud | $-10^8 Mean(|r|/Amount,w)$ | `neg_amihud_20/60` |
-| Volume shock | $\log(\overline V_s/\overline V_l)$ | `volshock_5_20` |
-| MA gap | $C/MA_w(C)-1$ | `ma_gap_20/60` |
-| Risk-adjusted momentum | $Momentum_h/Std(r,w)$ | `mom20_over_vol20`, `mom60_over_vol60` |
+| 采集 | 固定股票名单、起止日、行情与日历来源 | data/independent_daily/ 下的 cohort.csv、calendar.parquet、protocol.json、checkpoint.json 和逐股行情 quotes/ |
+| 面板与特征 | 逐股行情、市场日历、因子窗口和资格门槛 | 默认增量配置写到 reports/independent_daily_incremental/ 的 panel.parquet 和 features.parquet，保留每日资格、分数和收益标签 |
+| 配置选择与评价 | 截面因子、验证/测试年份、组合规则和费率 | reports/independent_daily_incremental/ 下的验证选择、样本外 IC、期间净收益和配对增量 |
+| 信号与复核 | 验证选中的配置、合格测试行、原始输入和代码身份 | signal.parquet、contract.json、manifest.json 和 verification.json |
 
-方向不会根据观察到的结果事后翻转。`expected_direction` 当前是 registry 元数据；未知方向信号
-不会被 pipeline 偷偷改符号。这些方向在正式 V1 前仍需写入冻结协议。
+## 2. 输入数据与日历对齐
 
-## 8. 横截面预处理
+### 2.1 股票池与时间
 
-默认使用日期内 Rank Gaussian：
+固定名单来自 [cohort_source.csv](reports/empirical_v4_qlib/cohort_source.csv)，基于 2015-01-05 可取的历史证券名单。构建名单时，在符合代码范围的证券中按 seed:code 的 SHA256 键排序取 300 股。固定队列保留获取失败的成员。
 
-$$
-u_{i,t}=\frac{rank(x_{i,t})}{N_t+1},\qquad
-z_{i,t}=\Phi^{-1}(u_{i,t})
-$$
+当前请求 2015-01-01—2023-12-31。独立日历由 AKShare 的 tool_trade_date_hist_sina 获得。固定起点队列只代表该队列，不能代表每年的动态全 A 股。
 
-- 先筛选当日 eligible universe；
-- 每个日期独立变换；
-- 不使用全样本均值或方差；
-- 也支持 `percentile_rank` 和 `zscore`。
+### 2.2 来源、字段与单位
 
-## 9. 统计评价
+[collect_independent_daily.py](scripts/collect_independent_daily.py) 串行采集，优先 Eastmoney，失败后新浪，再尝试 Dolt 的 chenditc/investment_data 库、final_a_stock_eod_price 表。主来源累计至少十只证券发生请求错误后，只尝试后续来源；规则由连接失败触发，不看收益。
 
-每日 Spearman IC：
+当前实际为新浪 273 股、Dolt 15 股、未取得 12 股，没有成功使用 Eastmoney 的成员。成功行情共 596,178 行，有效量价观测为 593,449 行。逐股记录见 [source_coverage.csv](reports/independent_daily_incremental/source_coverage.csv)；失败原因、抓取时间和 SHA256 在 data/independent_daily/checkpoint.json。
 
-$$
-IC_t=\rho_{Spearman}(z_{i,t}, y_{i,t})
-$$
-
-ICIR：
-
-$$
-ICIR=\sqrt{252}\frac{\overline{IC}}{\sigma(IC)}
-$$
-
-IC 汇总同时报告 IID 和 Newey-West/HAC 推断。每日横截面因子收益通过下式估计：
-
-$$
-y_{i,t}=\alpha_t+\beta_t z_{i,t}+\epsilon_{i,t}
-$$
-
-随后对 `beta_t` 时间序列报告均值、朴素 t 统计量以及 HAC 标准误、t 值和双侧 p 值。
-这里的 factor return 是单位标准化信号的横截面回归斜率，不等于可直接投资的组合收益。
-
-## 10. Research phase 与最终留出期
-
-带 `time_split` 的配置支持：
-
-| Phase | 统计使用范围 | 是否读取 final holdout |
+| 标准字段 | 含义 | 来源处理 |
 |---|---|---|
-| `development` | 仅开发期 | 否 |
-| `validation` | 仅验证期；此前历史只用于滚动特征/训练 | 否 |
-| `pre_holdout` | 开发期 + 验证期，明确标记探索性 | 否 |
-| `holdout` | 仅最终留出期 | 是，需双重门禁 |
-| `auto` | 有 split 时等于 `pre_holdout`；否则为全部配置样本 | 否 |
+| date, asset | 本地交易日期、字符串证券代码 | 日期归一化；一股一天唯一 |
+| open, high, low, close | 研究用复权 OHLC | Eastmoney/新浪请求 hfq；Dolt 使用 adjclose/close 同比例调整 |
+| volume | 成交股数 | Eastmoney 手数乘 100；Dolt 原量乘 100；新浪按接口返回单位保留 |
+| amount | 人民币成交额 | Dolt 原额乘 1,000；其他来源保留返回金额 |
+| turnover | 换手比例 | Eastmoney 百分数除以 100；Dolt 缺失；实验分数不依赖此列 |
+| provider, observed | 来源与有效观测标志 | 研究阶段补充，缺失不伪装成有效行情 |
 
-先复制模板，并在本地副本中填写正式数据路径与协议字段：
+Dolt 转换为 a_t=adjclose_t/close_t，再计算 P_t^research=a_t P_t^raw；原始字段另存 .raw.parquet。复权研究价格不是可直接提交订单的报价。
 
-```powershell
-Copy-Item configs/experiment_v1.yaml configs/local_experiment_v1.yaml
-```
+### 2.3 清洗与对齐顺序
 
-然后分别运行阶段：
+1. 采集器检查空响应、重复日期、非正价格和 low ≤ open/close ≤ high；数值解析失败报错。
+2. 每股按独立市场日历重新索引。缺少行情的交易日保留缺失；12 只失败成员也保留完整日期网格。
+3. OHLC、成交量、成交额六列均大于零时才置 observed=True；否则这些研究输入统一置为缺失。
+4. 不向前填价格、不跳过缺失日拼标签、不因未来收益缺失而提前删掉当前股票。
+5. 程序按配置选择面板和特征缓存位置。本文使用的增量配置将两表写到 `reports/independent_daily_incremental/`，基础配置 `real_research.yaml` 使用 `data/independent_daily/`。
 
-```powershell
-uv run robust-alpha-demo `
-  --config configs/local_experiment_v1.yaml `
-  --research-phase development
+## 3. 因子如何计算
 
-uv run robust-alpha-demo `
-  --config configs/local_experiment_v1.yaml `
-  --research-phase validation
-```
+令 C 为复权收盘价，V 为股数，A 为人民币成交额。窗口按市场交易日计算；std 为样本标准差，ddof=1。
 
-最终留出期必须同时满足：
+| 因子 | 实际公式 | 高分含义 |
+|---|---|---|
+| 五日反转 reversal_5 | −ln(C_t/C_(t−5)) | 过去五日下跌更多 |
+| 低波动 low_vol_20 | −std(ln(C_s/C_(s−1)), s=t−19,…,t) | 过去二十日波动更低 |
+| 压力反转 pressure_reversal_5 | reversal_5 × [1+max(shock_t,0)] | 放量时放大原反转分数的正负幅度 |
+| 中期动量 momentum_60_5 | ln(C_(t−5)/C_(t−60)) | 从第 60 到第 5 个滞后交易日涨幅更大 |
+| 中期动量 momentum_120_20 | ln(C_(t−20)/C_(t−120)) | 从第 120 到第 20 个滞后交易日涨幅更大 |
 
-1. `protocol.status: frozen`；
-2. `final_holdout_confirmed_untouched: true`；
-3. 显式传入 `--research-phase holdout --include-final-holdout`。
-
-任何一项缺失都会拒绝运行：
-
-```powershell
-uv run robust-alpha-demo `
-  --config configs/local_experiment_v1.yaml `
-  --research-phase holdout `
-  --include-final-holdout
-```
-
-## 11. Walk-forward OOS
-
-每个测试年执行以下步骤：
-
-1. 只使用之前 `train_years` 个可用日历年的 IC，每个候选因子至少需要 100 个有效日期；
-2. purge 掉标签跨年观测；
-3. 按训练期平均 IC 选择 top-k；
-4. 下一年将已选标准化信号等权平均为 `walk_forward_score`；
-5. 构建下一年 long-only 与 long-short 分位数组合；
-6. 拼接各测试年的 OOS 日收益、换手和成本结果。
-
-审计产物包括训练选择记录、下一年 IC、复合 OOS 组合日收益与成本后绩效。它解决了“只报告
-Walk-forward IC、却把全样本单因子组合叫作 OOS”的常见误导。
-
-## 12. 组合、换手和成本
-
-- Long-only：最高分位等权，总权重为 1；
-- Long-short：最高分位总权重 +1，最低分位总权重 -1，总名义敞口为 2；
-- 分位数由 `evaluation.quantile` 冻结；
-- 每日可用股票数至少达到 `evaluation.min_assets_per_date` 才建立组合；
-- 单因子组合是诊断结果；Walk-forward 复合组合才是选择感知的 OOS 诊断。
-
-单边换手定义为：
+其中：
 
 $$
-TO_t=\frac12\sum_i|w_{i,t}-\widetilde w_{i,t-1}|
+shock_{i,t}=\ln\left(\frac{V_{i,t}}{\frac1{20}\sum_{k=1}^{20}V_{i,t-k}}\right),\qquad
+ADV20_{i,t}=\frac1{20}\sum_{k=0}^{19}A_{i,t-k}.
 $$
 
-其中 $\widetilde w$ 是上一期收益漂移并按多空腿重新缩放后的权重。线性成本为：
+量的比较基准不含当天，避免当天放量同时抬高自己的基准；成交额门槛包含当天。
+
+假设价格由 10 跌到 9.5，反转值 −ln(0.95)≈0.05129；当天量为此前二十日均量两倍，压力反转为 −ln(0.95)×(1+ln2)≈0.08685。这是计算示例，不是样本结果。
+
+### 3.1 当日资格与预处理
+
+资格要求连续 121 个市场交易日（含信号日）有有效观测，覆盖 120 日滞后价格。ADV20 至少 1,000 万元，所有原始候选分数均有效。所有方案共享该股票池。
+
+在当日合格证券集合 U_t 内逐因子做百分位排名：
 
 $$
-R^{net}_t=R^{gross}_t-TO_t\frac{bps}{10,000}
+score_{i,t}=\frac{\operatorname{rank}_{j\in U_t}(f_{j,t})}{|U_t|}.
 $$
 
-绩效输出包括：
+同值使用 pandas 默认平均排名。组合候选将两个因子的当日百分位分数各取一半，分别检验普通反转加压力反转，以及低波动加两种中期动量。输出为无量纲排序分数。
 
-- 年化算术平均收益 `annualized_return`；
-- CAGR；
-- 年化波动、Sharpe、Sortino；
-- 最大回撤、Calmar、胜率和累计收益；
-- 有效期数、缺失期数和收益覆盖率。
+## 4. 标签、时间切分与方案选择
 
-Sharpe 当前未扣无风险利率。A 股个股 long-short 应被视为研究诊断，不代表能够低成本借券执行。
+### 4.1 预测哪段收益
 
-## 13. 多重检验
+当前 horizon=5：
 
-项目并列展示四种判断：
+$$
+y_{i,t}=\frac{O_{i,t+6}}{O_{i,t+1}}-1.
+$$
 
-- Naive：未校正双侧 p 值；
-- Bonferroni：控制 family-wise error rate；
-- Benjamini-Hochberg：控制 false discovery rate；
-- Joint moving-block maxT：所有信号按相同日期块联合抽样，保留时间簇和因子间依赖。
+t 收盘后形成分数，下一开盘进入，五个交易日后开盘退出。入场、退出两天都须有有效观测，缺失则标签为空。标签保守地在退出日 18:00 视为成熟；该时间是研究约定，不是供应商公开时间认证。
 
-MaxT 在全局零假设下先将每日因子收益去均值，再比较最大绝对 t 统计量。Monte Carlo p 值
-的最小分辨率约为 `1 / (B + 1)`；因此 AKShare smoke 的 100 次和快速测试的 20 次仅用于验证
-代码路径，不适合精细推断。
+### 4.2 数据如何分工
 
-## 14. 市场状态
+| 时间 | 用途 |
+|---|---|
+| 2015—2020 | 历史背景与滚动特征支持；当前流程没有在此拟合 ML 模型 |
+| 2021—2022 | 选择因子和配置，只用截至 2022-12-31 18:00 成熟的结果 |
+| 2023 | 时间外评价。该年份已用于研究，候选比较属于回顾性检验 |
 
-- Volatility：等权市场收益的 20 日波动，相对历史扩展中位数；
-- Trend：累计等权基准相对 120 日均线；
-- Dispersion：当日横截面收益标准差，相对历史扩展中位数。
+development_end 标明开发区间；当前函数实际按 validation_years、test_years 选择和评价。结束日期超过 2023-12-31 会被当前脚本拒绝，以免自动扩展到另一封存期间。
 
-阈值使用 `shift(1)`，不会利用未来状态。状态结果目前是探索性异质性描述，不是独立的确认性
-假设检验。
+### 4.3 组合权重规则
 
-## 15. 安装与质量检查
+每五个市场交易日决策一次，网格从完整日历首日开始。每次在合格证券中按 ADV20 降序、代码升序取最多 100 股；不足 50 股不评价该期。基准为同一批证券等权。
 
-要求 Python `>=3.11`，推荐使用 `uv`：
+令 r_i 为这批证券内再次排名的百分位，同分按代码顺序打破：
 
-```powershell
-uv sync --dev
-uv run ruff check .
-uv run pytest -q
-```
+$$
+u_i=\begin{cases}
+\mathbf1(r_i>0.8),&top\_20\\
+\mathbf1(r_i>0.2),&exclude\_bottom\_20\\
+1+0.5(2r_i-1),&bounded\_tilt
+\end{cases},\qquad w_i=\frac{u_i}{\sum_j u_j}.
+$$
 
-`uv.lock` 已提交；`.venv/`、原始数据、处理数据和生成报告均不会提交。
+bounded_tilt 使原始权重随排名平滑变化，再归一化；这里没有使用均值方差求解器。基准也按自己的漂移后持仓付费。
 
-如果依赖已存在但项目尚未安装：
+普通反转和低波动均测试三种规则。配对候选统一使用 `exclude_bottom_20` 规则。候选须有至少 26 个有效期间、有效期间覆盖至少 50%，且 2021、2022 各自平均净主动收益均大于零。新增候选还要用同一门槛检验相对指定基线的配对净增量。合格者中选验证平均主动收益最高者。无合格者时不导出信号。见 [validation_selection.csv](reports/independent_daily_incremental/validation_selection.csv)。
 
-```powershell
-$env:PYTHONPATH = (Resolve-Path "src").Path
-python -m pytest -q
-python -m robust_alpha.pipeline --config configs/base.yaml
-```
+## 5. 收益、成本与统计公式
 
-## 16. 合成数据快速开始
+### 5.1 自融资记账
 
-快速 smoke：
+成本为每整段 L1 10 bp，冲击系数为零。令 p 是交易前漂移权重，w 是费用后目标权重，q 是费用后资本占比：
 
-```powershell
-uv run robust-alpha-demo --config configs/test_smoke.yaml
-```
+$$
+TC(\Delta)=0.001\sum_i|\Delta_i|,\qquad q+TC(qw-p)=1.
+$$
 
-完整演示：
+求根得到 q，实际交易为 Δ=qw−p，费用通过减少投入资本支付：
 
-```powershell
-uv run robust-alpha-demo --config configs/base.yaml
-```
+$$
+R^{gross}=w^\top y,\quad R^{net}=q(1+w^\top y)-1,\quad
+p_i^{next}=\frac{w_i(1+y_i)}{1+w^\top y}.
+$$
 
-| 配置 | 规模 | 信号数 | Bootstrap 次数 |
+主动收益=策略净收益−同股票池基准净收益。实现复用 [accounting.py](../risk_aware_portfolio/src/risk_aware_portfolio/backtest/accounting.py) 与 [transaction_cost.py](../risk_aware_portfolio/src/risk_aware_portfolio/costs/transaction_cost.py)。例如空仓起步、满仓投资、纯线性费率 c=0.001，则 q=1/(1+c)，开仓也付费。
+
+任何一只当时入选证券缺失未来标签，该策略/基准成对期间均记缺失，不事后剔除证券。状态重置，下个完整期间从新分段开始；不把中断前后拼成连续净值。
+
+### 5.2 IC、HAC、日期块与多重检验
+
+每天对全部合格证券中的有效标签计算 Pearson IC 和 Spearman RankIC，至少 50 股且分数、标签非常数。IC 不限制为组合的 100 股。
+
+daily_icir=mean(RankIC_t)/std(RankIC_t)，未乘年化系数。五日标签每天形成，存在重叠，因此按日期估计标准误。
+
+当前 block_summary 保留完整日期位置。设有效日数 n，缺失日残差 e_t=0，其他日 e_t=x_t−x̄：
+
+$$
+S=\sum_t e_t^2+2\sum_{\ell=1}^L\left(1-\frac\ell{L+1}\right)\sum_t e_te_{t-\ell},\qquad
+SE(\bar x)=\frac{\sqrt{\max(S,0)n/(n-1)}}n.
+$$
+
+hac_t=x̄/SE，双侧 p 值为正态近似。IC 的 L=10；区间使用长度 20 日的循环日期块、2,000 次 bootstrap，取均值分布 2.5% 和 97.5% 分位数。缺失日位置保留。
+
+组合期间统计用 HAC 滞后 2、块长 4 个五日期间。配对增量逐期计算候选净主动收益减基线净主动收益。两边使用同一个等权基准，差值等于候选策略净收益减基线策略净收益。新增候选与基线共享股票池、时点、调仓规则和费率。IC 与配对收益分别在各自检验族内做 Holm 修正。配对表中的置信区间为单项日期块区间。
+
+## 6. 输出文件与已有结果
+
+| 指标 | 当前记录 |
+|---|---|
+| 验证选择 | low_vol_20 + exclude_bottom_20 |
+| 2023 低波动 RankIC | 0.081706（236 个可评价日期） |
+| RankIC 95% 日期块区间 | [0.032949, 0.129934] |
+| 八个分数的 IC 检验族 Holm p | 0.002763 |
+| 完整组合期间 | 47 个，占 48 个记录期间的 97.92% |
+| 相对等权的净主动收益均值 | +6.11 bp/五日期间 |
+| 净主动收益 95% 日期块区间 | [−7.95, +20.32] bp/五日期间 |
+
+六项配对比较均使用 2021—2022 的 87 个完整期间和 2023 的 47 个完整期间。收益单位为扣费后的 bp/五日期间。
+
+| 候选相对基线 | 2021—2022 净增量 | 2023 净增量 | 2023 95% 日期块区间 |
 |---|---:|---:|---:|
-| `configs/test_smoke.yaml` | 20 资产 × 320 日 | 5 | 20 |
-| `configs/base.yaml` | 60 资产 × 900 日 | 20 | 300 |
+| 压力反转相对五日反转 | −0.24 | +0.32 | [−2.42, +3.08] |
+| 五日反转加压力反转相对五日反转 | +0.23 | +0.22 | [−1.38, +1.81] |
+| 60–5 日动量相对低波动 | −9.09 | −4.87 | [−28.34, +18.13] |
+| 120–20 日动量相对低波动 | −8.25 | −3.73 | [−25.50, +18.89] |
+| 低波动加 60–5 日动量相对低波动 | −11.48 | −5.59 | [−25.87, +13.92] |
+| 低波动加 120–20 日动量相对低波动 | −6.43 | −3.07 | [−21.14, +16.09] |
 
-## 17. AKShare 真实数据 integration smoke
+2023 年压力反转与普通反转每日截面排名的平均 Spearman 相关为 0.9944。替换和混合的配对净增量都只在一个验证年为正。中期动量的两种窗口在 2023 年单独相对等权分别取得 +1.23 和 +2.37 bp/五日期间，均低于低波动，叠加到低波动后净收益也下降。六个候选均未通过逐年净增量门槛，2023 年的配对区间均跨零。压力反转和中期动量分数保留用于比较，验证选出的信号仍为低波动。
 
-AKShare 是当前唯一安装的数据接口；曾评估 BaoStock，但其服务端点在当前网络无法连接，已经从
-项目、锁文件和虚拟环境中完全删除。
+排序关系有证据，净主动收益区间仍跨零。复权价格研究尚未完整核证 ST、停牌、涨跌停、退市结算、公司行动现金；10 bp/L1 也没有证明资金容量。已有工程测试通过不等于真实成交验证。
 
-下载固定 40 股、2018–2020 日线：
-
-```powershell
-uv run robust-alpha-fetch-akshare `
-  --config configs/akshare_smoke.yaml `
-  --bypass-proxy
-```
-
-运行完整的来源感知报告：
-
-```powershell
-uv run robust-alpha-demo --config configs/akshare_smoke.yaml
-```
-
-本地 smoke 数据的确定性结构为 40 只股票、730 个市场日期和 29,200 行完整网格。精确质量
-统计请查看每次运行生成的 `tables/data_quality.csv`，而不要复制某一次运行的临时数字。
-
-此运行存在以下限制：
-
-- 股票由人工固定选择，存在选择偏差和幸存者偏差；
-- `universe_member` 不是真实历史指数成分；
-- 缺少可靠的历史 ST、涨跌停和官方停牌原因；
-- 当前 `qfq` OHLC 同时用于信号和开盘标签，不应解释为真实可成交价格；
-- 交易日历来自样本报价日期的并集，而不是交易所官方日历；
-- AKShare 包装第三方公开接口，没有机构级数据 SLA。
-
-因此该结果只能证明数据接入、清洗、对齐和计算链路可运行。
-
-## 18. 输出文件
-
-默认输出位于配置的 `output.directory`。命名 research phase 会写入对应子目录，防止不同阶段
-相互覆盖。
-
-| 产物 | 含义 |
+| 产物 | 用途 |
 |---|---|
-| `tables/data_quality.csv` | 覆盖、成员、可交易性和缺失质量摘要 |
-| `tables/daily_ic.csv` | 当前 evaluation window 的每日 Spearman IC |
-| `tables/ic_summary.csv` | IC、ICIR、命中率、IID 与 HAC 推断 |
-| `tables/daily_factor_returns.csv` | 每日横截面回归斜率 |
-| `tables/factor_return_summary.csv` | 朴素和 HAC 因子收益推断 |
-| `tables/walk_forward_selections.csv` | 每个测试年的训练期 top-k 选择轨迹 |
-| `tables/walk_forward_combinations.csv` | 所选单因子下一年每日 IC 的跨信号均值汇总；不是复合分数 IC |
-| `tables/walk_forward_portfolio_daily.csv` | 跨年份拼接的选因 OOS 组合、换手和成本 |
-| `tables/walk_forward_portfolio_performance.csv` | 选择感知的 OOS 绩效摘要 |
-| `tables/multiple_testing.csv` | Naive、Bonferroni、BH 和 maxT 结果 |
-| `tables/bootstrap_max_statistics.csv` | 联合零假设最大统计量分布 |
-| `tables/regime_dates.csv` | 每日市场状态和构造字段 |
-| `tables/regime_ic_summary.csv` | 各状态下的 IC 摘要 |
-| `tables/portfolio_daily.csv` | 单因子诊断组合日收益、换手和成本 |
-| `tables/portfolio_performance.csv` | 单因子诊断绩效；不能事后挑最高者称为 OOS |
-| `figures/*.png` | 最多六张诊断图；部分图依赖足够的年份和有效结果 |
-| `validation_report.md` | 数据源和 phase 感知的 Markdown 报告 |
-| `run_manifest.json` | 配置、输入、协议、lockfile 和产物 SHA256 等审计信息 |
+| [experiment.json](reports/independent_daily_incremental/experiment.json)、[selection.json](reports/independent_daily_incremental/selection.json) | 配置、截止时间与固定方案 |
+| [incremental_summary.csv](reports/independent_daily_incremental/incremental_summary.csv) | 相对指定基线的配对净收益、区间与测试期排名相关 |
+| [daily_coverage.csv](reports/independent_daily_incremental/daily_coverage.csv) | 每日有效观测、合格证券和可用标签数量 |
+| [daily_ic.csv](reports/independent_daily_incremental/daily_ic.csv)、[ic_summary.csv](reports/independent_daily_incremental/ic_summary.csv) | 每日 IC 与日期序列推断 |
+| [all_policy_periods.csv](reports/independent_daily_incremental/all_policy_periods.csv)、[policy_summary.csv](reports/independent_daily_incremental/policy_summary.csv) | 全部方案、缺失期间、分段、双方换手和主动收益 |
+| [signal.parquet](reports/independent_daily_incremental/signal.parquet)、[contract.json](reports/independent_daily_incremental/contract.json) | 测试期全部合格股票的 date、asset、entry_date、exit_date、score，以及分数、收益和费用口径 |
+| [manifest.json](reports/independent_daily_incremental/manifest.json)、[verification.json](reports/independent_daily_incremental/verification.json) | 输入输出与代码哈希、未来扰动和选择隔离核验 |
 
-Manifest 还记录运行时间、Python/关键包版本、Git commit/dirty 状态、样本覆盖、随机种子和结果
-证据范围。
+## 7. 如何运行
 
-## 19. 项目结构
+完整因子实验沿用本页开头建立的根环境。
 
-```text
-configs/                 可复现实验定义
-data/
-  README.md              数据字段、许可和目录约定
-  raw/                   私有/下载数据，Git ignored
-  processed/             生成研究面板，Git ignored
-reports/generated/       实施与验收证据、科学报告
-reports/generated/       生成表格、图和报告，Git ignored
-scripts/                 00 数据下载 + 01–05 可检查阶段脚本
-src/robust_alpha/
-  data/                  加载、Schema、质量、对齐、AKShare 适配
-  features/              20 个预定义价量信号
-  preprocessing/         日期内横截面变换
-  evaluation/            IC、因子收益和绩效指标
-  portfolio/             权重、收益、换手和成本
-  validation/            Phase、Walk-forward、Bootstrap、状态和 p 值校正
-tests/                   单元、前视防护、适配器和端到端 smoke
-configs/protocols/       冻结研究契约及 holdout 门禁
-pyproject.toml           包、CLI、依赖和工具配置
-uv.lock                  锁定依赖图
-```
+首次或断点续采先确认 [300 股名单](reports/empirical_v4_qlib/cohort_source.csv) 存在，再执行采集。中途中断后使用同一份配置和数据目录继续，检查 `checkpoint.json` 中每只股票的状态与来源错误。
 
-## 20. 自动化防护覆盖
+~~~powershell
+..\.venv\Scripts\python.exe scripts\collect_independent_daily.py --config configs\real_research_incremental.yaml
+~~~
 
-测试不只验证“代码能跑”，还覆盖：
+已有完整缓存时直接从下面的 `run` 开始。只想验证现有归档则运行 `verify`。正常结束会打印 `verification passed`，并在实验目录中写入 `verification.json`。
 
-- Schema、重复键、严格布尔值和 OHLC 不变量；
-- 稀疏资产日历拒绝；
-- `t+1/t+2` 开盘标签和交易状态；
-- 修改未来输入不改变过去特征；
-- 当日横截面变换和 universe 过滤；
-- 已知答案的 IC 与横截面回归；
-- 未来交易状态不能改变 `t` 日目标权重；
-- Walk-forward 只用训练期且正确生成下一年复合信号；
-- 研究 phase 和 holdout 双重门禁；
-- 换手、成本、多重校正和联合 Bootstrap 可复现性；
-- AKShare 字段归一化、缺报日网格和交易所拒绝规则；
-- 完整合成 pipeline smoke。
+~~~powershell
+..\.venv\Scripts\python.exe scripts\run_real_research.py run --config configs\real_research_incremental.yaml
+..\.venv\Scripts\python.exe scripts\run_real_research.py verify --config configs\real_research_incremental.yaml
+~~~
 
-## 21. 已知限制
+成功文件校验 SHA 后复用，失败信息保留。run 要求 300 个成员均已被访问。修改股票池、采集选择或研究协议时使用新实验目录。
 
-在正式展示或简历中必须保留这些边界：
+verify 检查输入、输出和代码哈希。把 2022-06-30 后 OHLC、量额乘 1.73，确认此前分数与资格逐值相同。再把 2023 主动收益改为 999，确认验证选择与原记录一致。
 
-1. AKShare 样本不是 point-in-time 股票池，不能支持实证 Alpha 结论；
-2. 没有完整退市股、IPO 历史、ST、涨跌停和官方停牌状态；
-3. 调整后研究价格与真实执行价格尚未分离；
-4. 执行模型没有状态化处理拒单、延迟退出和停牌持仓延续；
-5. 线性成本未覆盖卖侧印花税、最低佣金、滑点、冲击和容量；
-6. Long-short 未建模融券可得性和借券费；
-7. Long-only 尚未对 CSI 300/中证 800 等基准计算超额收益；
-8. 尚未做行业、市值、Beta 和风格中性化或风险归因；
-9. 多重检验的候选家庭目前以配置中的因子回归为主，未覆盖所有研究者自由度；
-10. HAC lag、Bootstrap block、分位数和成本假设仍需预先冻结并做敏感性分析；
-11. 状态分析是描述性的，不是独立确认性检验；
-12. `expected_direction` 尚未成为机器执行的单侧假设约束；
-13. 正式 V1 协议仍为 `DRAFT`，最终 holdout 尚未运行。
+## Qlib 模型对照
 
-## 22. 正式研究还需要什么
+[empirical_v4_qlib.yaml](configs/empirical_v4_qlib.yaml) 以同一固定 300 股名单、Qlib 日频子集和已有 BaoStock 缓存为输入。请求区间为 2015–2022 年。公共快照的日历缺口和价格归一化接缝进入审计，跨价格段的标签保留为空。部分成交额是代理量。其余数据处理见 [Qlib 适配器](src/robust_alpha/data/qlib_public.py)。
 
-要把本项目从“可信研究框架”升级为“可信 A 股实证研究”，至少需要：
+六个输入为五日反转、二十日反转、二十日低波动、120–20 日动量、负向量能冲击 $-\ln(V_t/\overline V_{t-20:t-1})$ 和日内反转 $-\ln(C_t/O_t)$。每日把合格截面因子百分位从 $(0,1]$ 映射到 $(-1,1]$。标签同为未来五个开盘到开盘区间的简单收益，训练目标使用当日有效标签的截面 z 分数。
 
-1. 确定股票池和历史成分来源；
-2. 获取未复权执行价、点时复权因子和公司行动；
-3. 获取历史 ST、停牌、涨跌停、上市和退市状态；
-4. 冻结 IPO seasoning、缺失开盘、价格限制和退市收益规则；
-5. 加入基准收益、行业/市值/Beta 中性和容量约束；
-6. 冻结成本、HAC lag、Bootstrap block 和候选假设家庭；
-7. 只用 development 开发，随后独立运行 validation；
-8. 将协议状态改为 `FROZEN V1` 后，最终 holdout 只运行一次。
+2019 年按正的验证 RankIC 均值和 Holm p≤0.05 筛选等权因子组合。Ridge 和 HGB 每年重新拟合，用该年开始前至多 756 个交易日窗口内的已成熟标签，并让每个训练日总权重相同。测试逐年覆盖 2020、2021、2022 年。配置给定两个模型的超参数。输出位于 reports/empirical_v4_qlib/，包含预测、逐年 IC、配对比较、分组收益与成本情景、覆盖和来源审计。[模型实现](src/robust_alpha/empirical_v4.py) · [逐年 IC](reports/empirical_v4_qlib/annual_ic.csv) · [配对比较](reports/empirical_v4_qlib/paired_comparison.csv)
 
-推荐的数据路线是 Tushare Pro 作为个人研究起点，Wind/CSMAR 等授权数据用于正式交叉验证。
+在本目录准备 data/empirical_v4/cohort.csv、data/qlib_public/ 的子集和相应来源缓存后运行。需要下载 Qlib 子集时，使用同一命令的 fetch 阶段。
 
-## 23. 推荐的项目表述
-
-适合写在简历或面试中的表述：
-
-> 构建了一个可复现的横截面 Alpha 研究框架，包含严格时序对齐、训练期选因、年度 OOS
-> 复合组合、交易成本、多重检验、市场状态分析、研究阶段隔离和哈希化实验审计；合成与
-> 公开数据运行用于验证研究机制和数据链路，尚未声称发现可交易 Alpha。
-
-不要写：
-
-- “发现了显著 A 股 Alpha”；
-- “AKShare 回测证明策略有效”；
-- “可以直接实盘”；
-- “当前结果无幸存者偏差”；
-- “已完成预注册和最终样本外检验”。
-
-## 24. 编号阶段
-
-端到端 CLI 是推荐入口；也可以逐阶段检查：
-
-```powershell
-uv run python scripts/01_build_panel.py --config configs/base.yaml
-uv run python scripts/02_compute_features.py --config configs/base.yaml
-uv run python scripts/03_run_signal_screen.py --config configs/base.yaml
-uv run python scripts/04_run_oos.py --config configs/base.yaml
-uv run python scripts/05_build_report.py --config configs/base.yaml
-```
-
-每个阶段都会从同一份 YAML 重新生成上游输入，确保可复现。正式 phase 研究建议使用
-`robust-alpha-demo --research-phase ...`，因为主 CLI 暴露了完整的阶段隔离和 holdout 门禁参数。
-
-更细的数据语义见 [`data/README.md`](README.md)，当前实现状态见
-本 README，冻结前决策见
-[研究契约](configs/protocols/factor_mining_v1.txt)。
-
-
-## 统一历史数据采集与 V3 接入
-
-本项目拥有公共采集器：`data/history_api.py` 隔离接口调用，`history_store.py` 负责原始存档与恢复，`historical.py` 复用 V3 规范化与审计。公共 bundle 为 `data/historical_v3/range`；完整来源、证据边界、数量、字段缺失和运行顺序见[总 README](../README.md)。不要调用旧 `complete_market_date_grid` 构造新历史数据，它会沿用停牌价格。
-
-```bat
-uv run robust-alpha-history all --config configs\historical_data.yaml
-uv run robust-alpha-history crosscheck
-uv run robust-alpha-history verify --bundle data\historical_v3\range
-```
-
-阶段可以单独运行 `probe/sample/year/range/bulk`。重复执行复用 SHA 校验通过的成功响应，失败会重试，原始版本保留。`range/acceptance.json` 给出实际下载数、退市/停牌、缺失率和未解决问题；`v3_pit_audit.json` 是正式门禁结果。未经认证的历史可用时间保持空值，不能通过估计 EOD 时间开放正式研究。
-
-直接挖因子沿用 `run_factor_mining.cmd` 或 `uv run python scripts\mine_factors.py mine --config configs\mine_real.yaml` 后 `evaluate`。候选公式在 `custom_factors` 配置；先冻结训练/验证选择和 trials，再评价独立数据，拒绝候选仍保留。原 40 股 qfq 缓存仅供旧探索实验复现，不与新未复权 canonical 数据混合。导入自有真实 CSV 时须保持供应商代码、单位和版本证据，补齐官方日历及真实历史可用时点后才能注册正式协议。
+~~~powershell
+..\.venv\Scripts\python.exe scripts\run_empirical_v4.py run --config configs\empirical_v4_qlib.yaml
+..\.venv\Scripts\python.exe scripts\run_empirical_v4.py verify --config configs\empirical_v4_qlib.yaml
+~~~

@@ -1,0 +1,29 @@
+name: independent_daily_research
+seed: 20261030
+data:
+  cohort: reports/empirical_v4_qlib/cohort_source.csv
+  start: '2015-01-01'
+  end: '2023-12-31'
+  directory: data/independent_daily
+  primary: eastmoney
+  fallback: sina
+  pause_seconds: 1.0
+  timeout_seconds: 60
+research:
+  horizon: 5
+  min_history: 120
+  min_assets: 50
+  min_adv_cny: 10000000
+  development_end: '2020-12-31'
+  validation_years: [2021, 2022]
+  test_years: [2023]
+  factors: [reversal_5, low_vol_20, pressure_reversal_5]
+  policies: [top_20, exclude_bottom_20, bounded_tilt]
+  portfolio_max_assets: 100
+  min_validation_periods: 26
+  min_validation_coverage: 0.5
+  cost_bps_per_l1: 10
+  hac_lags: 10
+  bootstrap_block: 20
+  bootstrap_repeats: 2000
+output: reports/independent_daily

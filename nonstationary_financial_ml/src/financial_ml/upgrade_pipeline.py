@@ -42,11 +42,10 @@ PROJECTS = ROOT.parent
 
 
 def source_hashes() -> dict:
-    files = []
+    files = [PROJECTS / "pyproject.toml", PROJECTS / "uv.lock"]
     for project in ("Robust_Alpha_Discovery", "nonstationary_financial_ml", "risk_aware_portfolio"):
         files.extend((PROJECTS / project / "src").rglob("*.py"))
         files.extend((PROJECTS / project / "scripts").rglob("*.py"))
-        files.append(PROJECTS / project / "uv.lock")
         files.append(PROJECTS / project / "pyproject.toml")
     return {str(p.relative_to(PROJECTS)): digest_file(p) for p in sorted(files)}
 

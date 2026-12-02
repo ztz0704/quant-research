@@ -132,6 +132,8 @@ class Archive:
                     "error": response["error"],
                 },
             )
+            if "10001011" in response["error"]:
+                raise RequestFailed("BaoStock denied access (10001011); stop without retry")
             if attempt < self.retries:
                 time.sleep(2 ** (attempt - 1))
         raise RequestFailed(f"{source}/{endpoint}: {response['error_type']}: {response['error']}")

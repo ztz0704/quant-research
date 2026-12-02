@@ -1,4 +1,4 @@
-"""Windows CMD V3 research runner; environments remain separate and versioned."""
+"""Run the V3 study using this checkout's shared research environment."""
 
 import argparse
 from pathlib import Path

@@ -24,12 +24,23 @@ Thumbs.db
 
 # Licensed, private, or generated data
 data/raw/
+data/empirical_v4/
+data/empirical_v4_qlib/
+data/qlib_public/
+data/source_probes/
+data/independent_daily/
 data/processed/
 data/synthetic/*.parquet
 data/synthetic/*.csv
 
 # Generated research outputs
 reports/generated/
+reports/empirical_v4/models/
+reports/empirical_v4/*.parquet
+reports/empirical_v4_qlib/models/
+reports/empirical_v4_qlib/*.parquet
+reports/independent_daily/*.parquet
+reports/independent_daily_incremental/*.parquet
 
 # Local overrides and secrets
 .env

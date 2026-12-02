@@ -242,7 +242,7 @@ def report(cfg: dict, generated_figures: list[Path]) -> None:
     (destination / "research_report.html").write_text("<!doctype html><html><head><meta charset='utf-8'><style>body{font-family:Arial,sans-serif;max-width:1200px;margin:32px auto}table{border-collapse:collapse}td,th{padding:5px;border:1px solid #ddd}</style></head><body>" + body + "</body></html>", encoding="utf-8")
     packages = ["numpy", "pandas", "scipy", "scikit-learn", "statsmodels", "matplotlib", "pyarrow", "joblib"]
     write_json({"config": cfg, "package_versions": {name: importlib.metadata.version(name) for name in packages},
-                "uv_lock_sha256": sha256(path("uv.lock")), "input_sha256": sha256(path(cfg["data"]["input_path"])),
+                "uv_lock_sha256": sha256(path("../uv.lock")), "input_sha256": sha256(path(cfg["data"]["input_path"])),
                 "predictions_sha256": sha256(destination / "predictions/oos_predictions.parquet"),
                 "figure_sha256": {filename.name: sha256(filename) for filename in generated_figures},
                 "code_sha256": {filename.relative_to(path(".")).as_posix(): sha256(filename)

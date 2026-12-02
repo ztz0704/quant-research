@@ -28,7 +28,8 @@ def write_manifest(path: Path, config: Config, input_path: Path) -> None:
         "created_utc": datetime.now(UTC).isoformat(),
         "config": config,
         "input_sha256": file_hash(input_path),
-        "lock_sha256": file_hash(root / "uv.lock"),
+        "lock_scope": "workspace",
+        "lock_sha256": file_hash(root.parent / "uv.lock"),
         "python": platform.python_version(),
         "packages": {
             name: importlib.metadata.version(name)
@@ -47,7 +48,8 @@ def verify_manifest(path: Path, config: Config, input_path: Path) -> None:
     manifest = json.loads(path.read_text(encoding="utf-8"))
     if manifest["config"] != config or manifest["input_sha256"] != file_hash(input_path):
         raise ValueError("Stale artifacts: config/data changed; rerun the pipeline")
-    if manifest["lock_sha256"] != file_hash(project_root() / "uv.lock"):
+    lock_root = project_root().parent if manifest.get("lock_scope") == "workspace" else project_root()
+    if manifest["lock_sha256"] != file_hash(lock_root / "uv.lock"):
         raise ValueError("Stale artifacts: lockfile changed; rerun the pipeline")
     if config["data"]["alpha_path"] and manifest.get("alpha_sha256") != file_hash(
         resolve_path(config["data"]["alpha_path"])
